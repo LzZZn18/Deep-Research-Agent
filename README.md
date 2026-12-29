@@ -116,7 +116,7 @@ uvicorn app.main:app --reload
 
 # 3. Worker（终端 B）
 cd backend
-.venv/Scripts/python -m app.worker
+.venv/Scripts/python  
 
 # 4. 前端（终端 C）
 cd frontend

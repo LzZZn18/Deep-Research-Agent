@@ -131,6 +131,7 @@ class VectorStore:
             )
             # 历史记录：保存最终报告（已存在的库用 IF NOT EXISTS 平滑加列）
             conn.execute("ALTER TABLE research_task ADD COLUMN IF NOT EXISTS report TEXT")
+            conn.execute("ALTER TABLE research_task ADD COLUMN IF NOT EXISTS run_id INTEGER NOT NULL DEFAULT 0")
             conn.execute("ALTER TABLE task_checkpoint ADD COLUMN IF NOT EXISTS critic_rounds TEXT")
             conn.commit()
 
@@ -372,23 +373,55 @@ class VectorStore:
     def finish_task(self, task_id: int, status: str = "done") -> None:
         self.set_task_status(task_id, status)
 
-    def finish_if_running(self, task_id: int, status: str = "done") -> None:
-        """仅当任务仍为 running 时才更新状态（避免覆盖已取消的任务）。"""
+    def run_status(self, task_id: int, run_id: int) -> str | None:
+        """旧轮次被续跑取代时返回 None。"""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT status FROM research_task WHERE id = %s AND run_id = %s",
+                (task_id, run_id),
+            ).fetchone()
+        return row[0] if row else None
+
+    def cancel_task(self, task_id: int, run_id: int) -> bool:
+        with self._connect() as conn:
+            return conn.execute(
+                "UPDATE research_task SET status = 'cancelled', updated_at = now() "
+                "WHERE id = %s AND run_id = %s AND status IN ('pending', 'running')",
+                (task_id, run_id),
+            ).rowcount == 1
+
+    def resume_task(self, task_id: int, run_id: int) -> bool:
+        with self._connect() as conn:
+            return conn.execute(
+                "UPDATE research_task SET status = 'pending', run_id = run_id + 1, updated_at = now() "
+                "WHERE id = %s AND run_id = %s AND status IN ('cancelled', 'failed')",
+                (task_id, run_id),
+            ).rowcount == 1
+
+    def fail_pending(self, task_id: int, run_id: int) -> None:
         with self._connect() as conn:
             conn.execute(
-                "UPDATE research_task SET status = %s, updated_at = now() "
-                "WHERE id = %s AND status = 'running'",
-                (status, task_id),
+                "UPDATE research_task SET status = 'failed', updated_at = now() "
+                "WHERE id = %s AND run_id = %s AND status = 'pending'", (task_id, run_id),
             )
-            conn.commit()
 
-    def start_if_pending(self, task_id: int) -> bool:
+    def finish_if_running(self, task_id: int, status: str = "done", *,
+                          run_id: int = 0, report: str | None = None) -> bool:
+        """报告和终态一起提交，取消或续跑后旧 worker 无权写回。"""
+        with self._connect() as conn:
+            return conn.execute(
+                "UPDATE research_task SET status = %s, report = COALESCE(%s, report), updated_at = now() "
+                "WHERE id = %s AND run_id = %s AND status = 'running'",
+                (status, report, task_id, run_id),
+            ).rowcount == 1
+
+    def start_if_pending(self, task_id: int, run_id: int = 0) -> bool:
         """仅当任务仍为 pending 时才置为 running；已被取消则返回 False。"""
         with self._connect() as conn:
             row = conn.execute(
                 "UPDATE research_task SET status = 'running', updated_at = now() "
-                "WHERE id = %s AND status = 'pending' RETURNING id",
-                (task_id,),
+                "WHERE id = %s AND run_id = %s AND status = 'pending' RETURNING id",
+                (task_id, run_id),
             ).fetchone()
             conn.commit()
         return row is not None
@@ -403,9 +436,16 @@ class VectorStore:
         critic_round: int = 0,
         critic_rounds: list | None = None,
         used_tokens: int = 0,
+        run_id: int = 0,
     ) -> None:
         """保存/更新任务断点检查点（plan/findings 存 JSON 字符串）。"""
         with self._connect() as conn:
+            # to_thread 已开始的事务可能晚于协程取消，锁定所属轮次后再写。
+            if not conn.execute(
+                "SELECT 1 FROM research_task WHERE id = %s AND run_id = %s AND status = 'running' FOR UPDATE",
+                (task_id, run_id),
+            ).fetchone():
+                return
             conn.execute(
                 """
                 INSERT INTO task_checkpoint
@@ -501,7 +541,7 @@ class VectorStore:
         """返回单个任务详情（问题、状态、报告、引用来源）。"""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT id, question, status, report, created_at FROM research_task WHERE id = %s",
+                "SELECT id, question, status, report, created_at, run_id FROM research_task WHERE id = %s",
                 (task_id,),
             ).fetchone()
             if row is None:
@@ -522,6 +562,7 @@ class VectorStore:
             "status": row[2],
             "report": row[3],
             "created_at": row[4].isoformat(),
+            "run_id": row[5],
             "sources": [{"citation_id": r[0], "title": r[1], "url": r[2]} for r in sources],
         }
 

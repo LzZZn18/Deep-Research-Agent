@@ -133,6 +133,7 @@ async def run_deep_research(
     max_critic_rounds: int,
     researcher_steps: int,
     emit: EmitFn | None = None,
+    run_id: int = 0,
 ) -> str:
     """多智能体深度研究：Planner → 并行 Researcher → Writer ⇄ Critic。
 
@@ -187,7 +188,7 @@ async def run_deep_research(
         plan = _extract_json(plan_text)
         await asyncio.to_thread(
             store.save_checkpoint, task_id, "planned",
-            plan=plan, critic_rounds=critic_rounds, used_tokens=used_tokens,
+            plan=plan, critic_rounds=critic_rounds, used_tokens=used_tokens, run_id=run_id,
         )
 
     complexity = plan.get("complexity", "research")  # 默认 research（安全侧）
@@ -223,12 +224,17 @@ async def run_deep_research(
                 await emit("researcher_done", {"index": idx, "sub_question": sub_q})
             return f"## 子问题 {idx + 1}：{sub_q}\n{resp.content.strip()}"
 
-        findings = await asyncio.gather(
-            *[research_one(i, q) for i, q in enumerate(sub_questions)]
-        )
+        # gather 在一个研究员失败时不会自动取消其余研究员，重试前先全部收尾。
+        jobs = [asyncio.create_task(research_one(i, q)) for i, q in enumerate(sub_questions)]
+        try:
+            findings = await asyncio.gather(*jobs)
+        finally:
+            for job in jobs:
+                job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
         await asyncio.to_thread(
             store.save_checkpoint, task_id, "researched",
-            plan=plan, findings=findings, critic_rounds=critic_rounds, used_tokens=used_tokens,
+            plan=plan, findings=findings, critic_rounds=critic_rounds, used_tokens=used_tokens, run_id=run_id,
         )
     else:
         # 恢复：补发 researcher_done 让前端正确显示已完成的研究
@@ -258,7 +264,7 @@ async def run_deep_research(
         await asyncio.to_thread(
             store.save_checkpoint, task_id, "writing",
             plan=plan, findings=findings, draft=draft, critic_round=0,
-            critic_rounds=critic_rounds, used_tokens=used_tokens,
+            critic_rounds=critic_rounds, used_tokens=used_tokens, run_id=run_id,
         )
 
     for r in range(critic_round, max_critic_rounds):
@@ -281,7 +287,7 @@ async def run_deep_research(
             await asyncio.to_thread(
                 store.save_checkpoint, task_id, "writing",
                 plan=plan, findings=findings, draft=draft, critic_round=r + 1,
-                critic_rounds=critic_rounds, used_tokens=used_tokens,
+                critic_rounds=critic_rounds, used_tokens=used_tokens, run_id=run_id,
             )
             break
         if emit:
@@ -302,7 +308,7 @@ async def run_deep_research(
         await asyncio.to_thread(
             store.save_checkpoint, task_id, "writing",
             plan=plan, findings=findings, draft=draft, critic_round=r + 1,
-            critic_rounds=critic_rounds, used_tokens=used_tokens,
+            critic_rounds=critic_rounds, used_tokens=used_tokens, run_id=run_id,
         )
 
     # 审核结束后，才把最终版报告流式推给前端（本次若无新撰写则依赖 answer 事件收尾）

@@ -580,6 +580,7 @@ textarea:focus {
   padding: 8px;
 }
 .history-item {
+  text-decoration: none;
   padding: 10px 12px;
   border-radius: 10px;
   cursor: pointer;
@@ -616,6 +617,7 @@ textarea:focus {
 .dot.failed {
   background: var(--red);
 }
+.dot.stopped,
 .dot.cancelled {
   background: #9ca3af;
 }
@@ -624,8 +626,9 @@ textarea:focus {
 .history-head {
   margin-bottom: 20px;
 }
-.history-head .btn-primary {
-  margin-top: 14px;
+.btn-ghost:disabled {
+  cursor: wait;
+  opacity: 0.6;
 }
 .history-head h1 {
   font-size: 22px;
@@ -634,6 +637,7 @@ textarea:focus {
   color: #111827;
 }
 .back-link {
+  text-decoration: none;
   background: none;
   border: none;
   color: var(--blue);

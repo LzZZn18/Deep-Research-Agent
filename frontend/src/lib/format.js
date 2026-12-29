@@ -1,0 +1,21 @@
+export function fmtElapsed(s) {
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}m ${r}s`;
+}
+
+export function taskStatusText(s) {
+  return s === 'done' ? '完成'
+    : s === 'failed' ? '失败'
+    : s === 'cancelled' ? '已取消'
+    : s === 'pending' ? '排队中'
+    : '进行中';
+}
+
+export function fmtDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}

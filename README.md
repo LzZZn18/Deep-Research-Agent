@@ -84,7 +84,7 @@ flowchart TB
 | 任务队列 | Redis + arq | arq 是 asyncio 原生队列，与 FastAPI 技术栈一致 |
 | 后端 | FastAPI + uvicorn | 异步高性能，原生支持 SSE |
 | 认证 | Argon2id、PyJWT、Redis | 密码哈希、会话撤销与刷新令牌轮换 |
-| 前端 | Vue 3 + Pinia + Vue Router + Vite | 响应式驱动实时进度，构建快 |
+| 前端 | Vue 3 + Pinia + Vue Router + Vite + ECharts | 响应式驱动实时进度，构建快 |
 | 导出 | docx / html2pdf.js | 前端直接生成，无需后端渲染 |
 
 ---
@@ -139,10 +139,39 @@ npm run dev
 
 首次打开网页会跳转到 `/login`。在 `/register` 输入用户名、邮箱和两次密码，注册成功后会自动登录。用户名为 2 至 50 个字母、汉字、数字、下划线或短横线，密码为 8 至 128 个字符。用户名和邮箱分别忽略大小写判重。本版本不发送邮件，也不提供邮箱验证或找回密码。
 
-- 侧栏底部的账号菜单可进入 `/profile` 编辑用户名和邮箱、修改密码或退出登录。退出会撤销当前会话，改密会让所有设备的旧会话失效。退出不会取消已提交的后台研究。
+- 侧栏底部的账号菜单可进入 `/profile` 编辑用户名和邮箱，查看注册时间和最近登录时间。进入“账号安全”可修改密码、退出当前设备或确认退出所有设备。改密会让所有设备的旧会话失效。退出不会取消已提交的后台研究。
 - API 和 Worker 自动补齐表结构。升级前请备份数据库，待在途任务结束后同步更新两个服务。旧任务和旧来源的 `user_id` 保留为空，不会自动分给新账号。旧数据仍在数据库中，网页仅列出登录账号的任务。
 - 任务详情 `/tasks/:id` 支持刷新恢复。任务查询、进度流、取消和续跑均校验归属，访问其他用户的任务返回 404。来源按用户和 URL 去重，长期库只在同一账号内复用。
 - 本地使用 Vite 或 Nginx 同源代理 `/api`。Compose 默认只将数据库、Redis 和 API 端口映射至本机，网页入口为 80 端口。HTTPS 部署设置 `COOKIE_SECURE=true`。
+
+### 数据分析
+
+登录后点击侧栏「数据分析」进入 `/dashboard`。默认显示全部历史，可切换近 7 天、近 30 天或自定义日期（北京时间，包含首尾两天）。点击任务状态条查看对应任务，资源排行可按 Token、预估费用或完成耗时排序。
+
+- 消耗按模型调用发生日期归集，与个人用量中心一致。研究员合并展示。智能体模型耗时可包含并行调用，不能直接用来计算研究总耗时。
+- 任务按最终结束日期归集。成功率为完成数除以完成与失败之和，分母为零时显示「—」。状态占比还包含已取消任务。续跑时以最新状态为准。
+- 平均和最长耗时仅统计完成任务。新版 worker 从认领到结束逐轮累计，不含排队和两轮之间的暂停。旧数据使用创建到最后更新时间估算。异常停机的轮次参考最近调用时间估算。已删除任务只保留统计，隐藏标题与链接。
+- `GET /api/dashboard/overview` 返回当前用户的指标、趋势、智能体和状态分布。`GET /api/dashboard/ranking` 支持 `metric=tokens|cost|duration`，传入 `status=done|failed|cancelled` 时返回分页明细。两个接口共用 `period=all|7d|30d|custom`，自定义日期需提供 `start`、`end`（YYYY-MM-DD）。
+
+升级时重启 API 和 worker，初始化会自动补齐计时字段，无需清空 PostgreSQL。
+
+### 个人用量中心
+
+进入 `/profile#usage`，选择累计、本月或今日，查看输入 Token、输出 Token、总 Token 和人民币预估费用。展开“各 Agent 用量”可查看各角色的消耗。消费明细按研究汇总，点击问题可打开详情。
+
+按北京时间归集 `task_trace` 中已记录的模型调用。跨日任务按每次调用的记录时间分别计入。失败、取消、删除前已经发生的用量也会保留，已删除的研究隐藏问题和链接。费用使用调用时的预估值，实际金额以供应商账单为准。
+
+### 管理历史记录
+
+侧栏按创建时间从新到旧展示，每页 10 条。输入关键词可搜索问题和报告正文，点击“已收藏”可在收藏范围内继续搜索。点击星标收藏或取消收藏。
+
+点击垃圾桶后需要再次确认。排队中或执行中的任务请先取消。删除采用软删除，记录会从列表、详情和重复问题查询中移除，调用用量和来源数据保留。页面暂不提供恢复入口。
+
+| 方法 | 接口 | 用法 |
+|---|---|---|
+| GET | `/api/tasks?page=1&page_size=10` | 可选 `q`、`favorites_only=true`。返回 `items`、`total`、`page`、`page_size`、`pages`。不传参数沿用旧版数组格式。 |
+| PUT | `/api/tasks/{id}/favorite` | JSON 请求体 `{"is_favorite": true}`，传 `false` 取消收藏 |
+| DELETE | `/api/tasks/{id}` | 删除已结束的研究记录 |
 
 ### 调用接口
 
@@ -154,6 +183,8 @@ npm run dev
 | POST | `/api/auth/login` | `identifier`（用户名或邮箱）、`password` |
 | POST | `/api/auth/refresh` | 携带刷新 Cookie，原刷新令牌仅可成功轮换一次 |
 | POST | `/api/auth/logout` | 携带刷新 Cookie，撤销当前会话 |
+| POST | `/api/auth/logout-all` | 使该账号所有现有会话失效 |
+| GET | `/api/users/usage` | `period` 可选 `all`、`month`、`today`，`page` 从 1 开始，`page_size` 默认 8。汇总与 Agent 数据涵盖整个所选时段，仅明细分页。 |
 | GET | `/api/auth/me` | 返回当前账号资料 |
 | PUT | `/api/auth/profile` | 提交 `username` 和 `email` |
 | PUT | `/api/auth/password` | 提交 `current_password` 和 `new_password` |

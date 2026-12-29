@@ -147,3 +147,18 @@ async def test_researcher_tool_loop():
     assert tool.calls == ["x"]
     assert resp.content == "这是子问题的发现摘要。"
     assert resp.tool_calls == []
+
+
+async def test_final_call_is_recorded_when_budget_exceeded(store, research_plan, monkeypatch):
+    from app.agent.orchestrator import BudgetExceeded
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "token_budget", 20)
+    tid = store.create_task("预算测试")
+    with pytest.raises(BudgetExceeded):
+        await run_deep_research(
+            provider=FakeProvider(research_plan), store=store, tools=[FakeSearchTool()],
+            question="预算测试", task_id=tid, max_sub_questions=2, max_critic_rounds=2,
+            researcher_steps=5,
+        )
+    assert store.task_stats(tid)["total_tokens"] == 30

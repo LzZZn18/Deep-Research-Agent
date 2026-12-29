@@ -53,6 +53,14 @@ def logout(request: Request, response: Response, auth: Auth):
     return {"ok": True}
 
 
+@router.post("/logout-all")
+def logout_all(principal: CurrentUser, response: Response, auth: Auth):
+    if not auth.users.revoke_sessions(principal.id, principal.user["auth_version"]):
+        raise unauthorized()
+    auth.logout(None, response)
+    return {"ok": True}
+
+
 @router.get("/me", response_model=UserProfile)
 def me(principal: CurrentUser):
     return principal.user

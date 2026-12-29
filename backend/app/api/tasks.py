@@ -4,12 +4,12 @@ import json
 import redis.asyncio as aioredis
 from arq import create_pool
 from arq.connections import RedisSettings
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
 from app.core.config import Settings, get_settings
 from app.core.dependencies import Auth, CurrentUser, get_store
-from app.schemas.research import ResearchRequest
+from app.schemas.research import FavoriteUpdate, ResearchRequest
 
 router = APIRouter()
 
@@ -121,7 +121,8 @@ async def task_events(task_id: int, principal: CurrentUser, auth: Auth, settings
                                 return
         if status == "done":
             result = await asyncio.to_thread(store.get_task, task_id, user_id=principal.id)
-            yield _sse("answer", {"content": result["report"] or ""})
+            if result:
+                yield _sse("answer", {"content": result["report"] or ""})
         elif status == "failed":
             yield _sse("error", {"message": "研究失败，请重试或从断点恢复"})
         else:
@@ -143,9 +144,39 @@ async def queue_stats(principal: CurrentUser):
 
 
 @router.get("/tasks")
-async def list_tasks(principal: CurrentUser):
+async def list_tasks(
+    principal: CurrentUser,
+    page: int | None = Query(None, ge=1),
+    page_size: int | None = Query(None, ge=1, le=100),
+    q: str = Query("", max_length=200),
+    favorites_only: bool = False,
+):
     store = await asyncio.to_thread(get_store)
-    return await asyncio.to_thread(store.list_tasks, principal.id, 50)
+    # 无参数调用保留原有的数组格式。
+    if page is None and page_size is None and not q and not favorites_only:
+        return await asyncio.to_thread(store.list_tasks, principal.id)
+    return await asyncio.to_thread(
+        store.task_history, principal.id, page or 1, page_size or 10, q.strip(), favorites_only,
+    )
+
+
+@router.put("/tasks/{task_id}/favorite")
+async def favorite(task_id: int, data: FavoriteUpdate, principal: CurrentUser):
+    store = await asyncio.to_thread(get_store)
+    if not await asyncio.to_thread(store.set_favorite, task_id, principal.id, data.is_favorite):
+        raise HTTPException(404, "任务不存在")
+    return {"is_favorite": data.is_favorite}
+
+
+@router.delete("/tasks/{task_id}")
+async def delete_task(task_id: int, principal: CurrentUser):
+    store = await asyncio.to_thread(get_store)
+    result = await asyncio.to_thread(store.delete_history, task_id, principal.id)
+    if result == "missing":
+        raise HTTPException(404, "任务不存在")
+    if result == "active":
+        raise HTTPException(409, "请先取消正在排队或执行的研究")
+    return {"deleted": True}
 
 
 @router.get("/tasks/lookup")

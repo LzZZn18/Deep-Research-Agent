@@ -156,17 +156,11 @@ async def run_deep_research(
     used_tokens: int = cp.get("used_tokens") if cp else 0
 
     async def record(ev: dict) -> None:
-        """把一次 LLM/工具调用记入 trace：算成本 → 实时推送 → 落库。"""
+        """把一次 LLM/工具调用记入 trace：算成本 → 落库 → 实时推送。"""
         nonlocal used_tokens
         used_tokens += ev.get("prompt_tokens", 0) + ev.get("completion_tokens", 0)
-        if token_budget > 0 and used_tokens > token_budget:
-            raise BudgetExceeded(
-                f"超出 token 预算（已用 {used_tokens} / 上限 {token_budget}），已中止研究"
-            )
         cost = compute_cost(model, ev.get("prompt_tokens", 0), ev.get("completion_tokens", 0))
         ev = {**ev, "cost": cost}
-        if emit:
-            await emit("trace", ev)
         await asyncio.to_thread(
             store.add_trace,
             task_id,
@@ -181,6 +175,13 @@ async def run_deep_research(
             cost,
             ev.get("duration_ms", 0),
         )
+        # 超过单任务预算的最后一次调用也已产生实际用量。
+        if token_budget > 0 and used_tokens > token_budget:
+            raise BudgetExceeded(
+                f"超出 token 预算（已用 {used_tokens} / 上限 {token_budget}），已中止研究"
+            )
+        if emit:
+            await emit("trace", ev)
 
     # 1. Planner：判断复杂度 + 拆子问题（已完成则从检查点恢复）
     if stage == "created":

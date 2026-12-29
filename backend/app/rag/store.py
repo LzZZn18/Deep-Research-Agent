@@ -153,6 +153,17 @@ class VectorStore:
             # 历史记录：保存最终报告（已存在的库用 IF NOT EXISTS 平滑加列）
             conn.execute("ALTER TABLE research_task ADD COLUMN IF NOT EXISTS report TEXT")
             conn.execute("ALTER TABLE research_task ADD COLUMN IF NOT EXISTS run_id INTEGER NOT NULL DEFAULT 0")
+            conn.execute("""
+                ALTER TABLE research_task ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;
+                ALTER TABLE research_task ADD COLUMN IF NOT EXISTS finished_at TIMESTAMPTZ;
+                ALTER TABLE research_task ADD COLUMN IF NOT EXISTS duration_ms BIGINT;
+                ALTER TABLE research_task ADD COLUMN IF NOT EXISTS duration_estimated BOOLEAN NOT NULL DEFAULT false;
+                ALTER TABLE research_task ADD COLUMN IF NOT EXISTS is_favorite BOOLEAN NOT NULL DEFAULT false;
+                ALTER TABLE research_task ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+                CREATE INDEX IF NOT EXISTS task_favorites_by_owner
+                    ON research_task (user_id, created_at DESC, id DESC)
+                    WHERE is_favorite AND deleted_at IS NULL;
+            """)
             conn.execute("ALTER TABLE task_checkpoint ADD COLUMN IF NOT EXISTS critic_rounds TEXT")
             conn.commit()
 
@@ -171,8 +182,8 @@ class VectorStore:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT id, question, status, created_at FROM research_task "
-                "WHERE question = %s AND user_id = %s AND status = 'done' "
-                "ORDER BY created_at DESC LIMIT 1",
+                "WHERE question = %s AND user_id = %s AND status = 'done' AND deleted_at IS NULL "
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
                 (question, user_id),
             ).fetchone()
         if row is None:
@@ -410,10 +421,19 @@ class VectorStore:
             ).fetchone()
         return row[0] if row else None
 
+    # 与状态变更原子提交本轮耗时。排队时取消不增加耗时。
+    _stop_clock = """
+        finished_at = now(), updated_at = now(),
+        duration_estimated = duration_estimated OR (status = 'running' AND started_at IS NULL),
+        duration_ms = COALESCE(duration_ms, 0) + CASE WHEN status = 'running'
+            THEN GREATEST(0, EXTRACT(EPOCH FROM now() - COALESCE(started_at, created_at)) * 1000)::bigint
+            ELSE 0 END
+    """
+
     def cancel_task(self, task_id: int, run_id: int) -> bool:
         with self._connect() as conn:
             return conn.execute(
-                "UPDATE research_task SET status = 'cancelled', updated_at = now() "
+                f"UPDATE research_task SET status = 'cancelled', {self._stop_clock} "
                 "WHERE id = %s AND run_id = %s AND status IN ('pending', 'running')",
                 (task_id, run_id),
             ).rowcount == 1
@@ -421,15 +441,20 @@ class VectorStore:
     def resume_task(self, task_id: int, run_id: int) -> bool:
         with self._connect() as conn:
             return conn.execute(
-                "UPDATE research_task SET status = 'pending', run_id = run_id + 1, updated_at = now() "
-                "WHERE id = %s AND run_id = %s AND status IN ('cancelled', 'failed')",
+                """UPDATE research_task SET status = 'pending', run_id = run_id + 1, updated_at = now(),
+                    started_at = NULL, finished_at = NULL,
+                    duration_estimated = duration_estimated OR duration_ms IS NULL,
+                    duration_ms = COALESCE(duration_ms,
+                        GREATEST(0, EXTRACT(EPOCH FROM updated_at - created_at) * 1000)::bigint)
+                """
+                "WHERE id = %s AND run_id = %s AND deleted_at IS NULL AND status IN ('cancelled', 'failed')",
                 (task_id, run_id),
             ).rowcount == 1
 
     def fail_pending(self, task_id: int, run_id: int) -> None:
         with self._connect() as conn:
             conn.execute(
-                "UPDATE research_task SET status = 'failed', updated_at = now() "
+                f"UPDATE research_task SET status = 'failed', {self._stop_clock} "
                 "WHERE id = %s AND run_id = %s AND status = 'pending'", (task_id, run_id),
             )
 
@@ -438,7 +463,7 @@ class VectorStore:
         """报告和终态一起提交，取消或续跑后旧 worker 无权写回。"""
         with self._connect() as conn:
             return conn.execute(
-                "UPDATE research_task SET status = %s, report = COALESCE(%s, report), updated_at = now() "
+                f"UPDATE research_task SET status = %s, report = COALESCE(%s, report), {self._stop_clock} "
                 "WHERE id = %s AND run_id = %s AND status = 'running'",
                 (status, report, task_id, run_id),
             ).rowcount == 1
@@ -447,7 +472,7 @@ class VectorStore:
         """仅当任务仍为 pending 时才置为 running；已被取消则返回 False。"""
         with self._connect() as conn:
             row = conn.execute(
-                "UPDATE research_task SET status = 'running', updated_at = now() "
+                "UPDATE research_task SET status = 'running', started_at = now(), updated_at = now() "
                 "WHERE id = %s AND run_id = %s AND status = 'pending' RETURNING id",
                 (task_id, run_id),
             ).fetchone()
@@ -531,28 +556,65 @@ class VectorStore:
             )
             conn.commit()
 
-    def list_tasks(self, user_id: int, limit: int = 50) -> list[dict]:
-        """按时间倒序列出任务（仅元信息，不含报告正文）。"""
+    def task_history(self, user_id: int, page: int, page_size: int,
+                     query: str = "", favorites_only: bool = False) -> dict:
+        """同一快照内计数、校正页码并返回元信息。关键词按字面值匹配。"""
+        where = "user_id = %s AND deleted_at IS NULL"
+        params = [user_id]
+        if favorites_only:
+            where += " AND is_favorite"
+        if query:
+            where += " AND (strpos(lower(question), lower(%s)) > 0 OR strpos(lower(report), lower(%s)) > 0)"
+            params.extend([query, query])
         with self._connect() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            total = conn.execute(f"SELECT count(*) FROM research_task WHERE {where}", params).fetchone()[0]
+            pages = max(1, (total + page_size - 1) // page_size)
+            page = min(page, pages)
             rows = conn.execute(
-                """
-                SELECT id, question, status, created_at
-                FROM research_task WHERE user_id = %s
-                ORDER BY created_at DESC
-                LIMIT %s
-                """,
-                (user_id, limit),
+                f"SELECT id, question, status, created_at, is_favorite FROM research_task WHERE {where} "
+                "ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s",
+                [*params, page_size, (page - 1) * page_size],
             ).fetchall()
-        return [
-            {"id": r[0], "question": r[1], "status": r[2], "created_at": r[3].isoformat()}
-            for r in rows
+        items = [
+            {"id": r[0], "question": r[1], "status": r[2], "created_at": r[3].isoformat(),
+             "is_favorite": r[4]} for r in rows
         ]
+        return {"items": items, "total": total, "page": page, "page_size": page_size, "pages": pages}
+
+    def list_tasks(self, user_id: int, limit: int = 50) -> list[dict]:
+        return self.task_history(user_id, 1, limit)["items"]
+
+    def set_favorite(self, task_id: int, user_id: int, favorite: bool) -> bool:
+        with self._connect() as conn:
+            return conn.execute(
+                "UPDATE research_task SET is_favorite = %s "
+                "WHERE id = %s AND user_id = %s AND deleted_at IS NULL",
+                (favorite, task_id, user_id),
+            ).rowcount == 1
+
+    def delete_history(self, task_id: int, user_id: int) -> str:
+        """只删除已结束任务的历史入口，保留用量和同账号复用的网页来源。"""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT status FROM research_task WHERE id = %s AND user_id = %s "
+                "AND deleted_at IS NULL FOR UPDATE", (task_id, user_id),
+            ).fetchone()
+            if not row:
+                return "missing"
+            if row[0] not in ("done", "failed", "cancelled"):
+                return "active"
+            conn.execute(
+                "UPDATE research_task SET deleted_at = now(), is_favorite = false "
+                "WHERE id = %s AND user_id = %s", (task_id, user_id),
+            )
+            return "deleted"
 
     def task_status_counts(self, user_id: int) -> dict:
         """按状态统计任务数量（用于队列/状态监控）。"""
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT status, COUNT(*) FROM research_task WHERE user_id = %s GROUP BY status", (user_id,)
+                "SELECT status, COUNT(*) FROM research_task WHERE user_id = %s AND deleted_at IS NULL GROUP BY status", (user_id,)
             ).fetchall()
         return {r[0]: r[1] for r in rows}
 
@@ -560,7 +622,11 @@ class VectorStore:
         """把卡在 running 状态的任务标记为 failed（worker 重启时清理僵尸）。"""
         with self._connect() as conn:
             cur = conn.execute(
-                "UPDATE research_task SET status = 'failed' WHERE status = 'running'"
+                """UPDATE research_task SET status = 'failed', finished_at = now(), duration_estimated = true,
+                    duration_ms = COALESCE(duration_ms, 0) + GREATEST(0, EXTRACT(EPOCH FROM
+                        COALESCE((SELECT max(created_at) FROM task_trace WHERE task_id = research_task.id),
+                                 updated_at) - COALESCE(started_at, created_at)) * 1000)::bigint
+                    WHERE status = 'running'"""
             )
             conn.commit()
             return cur.rowcount
@@ -569,8 +635,8 @@ class VectorStore:
         """返回单个任务详情（问题、状态、报告、引用来源）。"""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT id, question, status, report, created_at, run_id FROM research_task "
-                "WHERE id = %s AND user_id IS NOT DISTINCT FROM %s",
+                "SELECT id, question, status, report, created_at, run_id, is_favorite FROM research_task "
+                "WHERE id = %s AND user_id IS NOT DISTINCT FROM %s AND deleted_at IS NULL",
                 (task_id, user_id),
             ).fetchone()
             if row is None:
@@ -592,6 +658,7 @@ class VectorStore:
             "report": row[3],
             "created_at": row[4].isoformat(),
             "run_id": row[5],
+            "is_favorite": row[6],
             "sources": [{"citation_id": r[0], "title": r[1], "url": r[2]} for r in sources],
         }
 

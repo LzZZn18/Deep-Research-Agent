@@ -6,7 +6,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from redis.exceptions import RedisError
 
-from app.api import auth, tasks
+from app.api import auth, dashboard, tasks, users
 from app.core.config import get_settings
 
 
@@ -22,6 +22,8 @@ app = FastAPI(title="Deep Research", version="0.2.0", lifespan=lifespan)
 # Vite 和 Nginx 均通过同源 /api 代理，不开放跨域 Cookie 请求。
 app.include_router(auth.router, prefix="/api")
 app.include_router(tasks.router, prefix="/api")
+app.include_router(users.router, prefix="/api")
+app.include_router(dashboard.router, prefix="/api")
 
 
 @app.exception_handler(RequestValidationError)

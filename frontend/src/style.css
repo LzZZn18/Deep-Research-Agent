@@ -563,12 +563,6 @@ textarea:focus {
   color: var(--blue);
   background: rgba(47, 111, 237, 0.12);
 }
-.sidebar-title {
-  font-size: 12px;
-  color: var(--text-dim);
-  padding: 0 8px 8px;
-  letter-spacing: 0.04em;
-}
 .history-list {
   display: flex;
   flex-direction: column;
@@ -580,10 +574,7 @@ textarea:focus {
   padding: 8px;
 }
 .history-item {
-  text-decoration: none;
-  padding: 10px 12px;
   border-radius: 10px;
-  cursor: pointer;
   transition: background 0.12s;
 }
 .history-item:hover {

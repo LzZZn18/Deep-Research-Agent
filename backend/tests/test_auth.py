@@ -174,3 +174,165 @@ def test_legacy_schema_upgrade_preserves_records(store):
     assert store.get_source(url, owned) is None
     store.add_source(owned, url, "新来源", [], [])
     assert store.get_source(url, tid)["title"] == "历史来源"
+
+
+async def test_history_page_search_favorite_delete(client, store):
+    uid = await register(client)
+    ids = [store.create_task(f"历史问题 {i}", "done", user_id=uid) for i in range(12)]
+    store.save_report(ids[0], "报告内的 DeepSearch_100%")
+    store.save_report(ids[1], "DeepSearchA1000")
+    with store._connect() as conn:
+        conn.execute("UPDATE research_task SET created_at = now() WHERE user_id = %s", (uid,))
+
+    first = (await client.get("/api/tasks?page=1")).json()
+    assert (first["total"], first["pages"], len(first["items"])) == (12, 2, 10)
+    second = (await client.get("/api/tasks?page=2")).json()
+    assert [t["id"] for t in second["items"]] == [ids[1], ids[0]]
+    assert (await client.get("/api/tasks?page=0")).status_code == 422
+    assert (await client.get("/api/tasks?page_size=101")).status_code == 422
+    for term in ["deepsearch_100%", "历史问题 0", "%", "_"]:
+        data = (await client.get("/api/tasks", params={"q": term})).json()
+        assert [item["id"] for item in data["items"]] == [ids[0]]
+        assert "report" not in data["items"][0]
+
+    path = f"/api/tasks/{ids[0]}"
+    for favorite in [True, True, False, True]:
+        result = await client.put(path + "/favorite", json={"is_favorite": favorite})
+        assert result.json() == {"is_favorite": favorite}
+        assert (await client.get(path)).json()["is_favorite"] == favorite
+        favs = (await client.get("/api/tasks?favorites_only=true&q=DeepSearch")).json()
+        assert favs["total"] == int(favorite)
+    assert (await client.delete(path)).status_code == 200
+    assert (await client.get(path)).status_code == 404
+    assert (await client.get("/api/tasks/lookup", params={"question": "历史问题 0"})).json()["task"] is None
+    assert (await client.get("/api/tasks?favorites_only=true")).json()["items"] == []
+    assert (await client.delete(f"/api/tasks/{ids[1]}")).status_code == 200
+    assert (await client.get("/api/tasks?page=2")).json()["page"] == 1
+    assert (await client.get("/api/queue/stats")).json()["tasks"] == {"done": 10}
+
+
+async def test_history_permissions_and_active_tasks(client, store):
+    uid = await register(client)
+    for status in ["pending", "running"]:
+        tid = store.create_task("active", status, user_id=uid)
+        assert (await client.delete(f"/api/tasks/{tid}")).status_code == 409
+    tid = store.create_task("cancelled", "cancelled", user_id=uid)
+    assert (await client.delete(f"/api/tasks/{tid}")).status_code == 200
+    assert not store.resume_task(tid, 0)
+    private = store.create_task("个人历史", "done", user_id=uid)
+    path = f"/api/tasks/{private}"
+    assert (await client.put(path + "/favorite", json={"is_favorite": True})).status_code == 200
+    await register(client, "Bob")
+    assert (await client.get("/api/tasks?q=个人历史&favorites_only=true")).json()["total"] == 0
+    assert (await client.put(path + "/favorite", json={"is_favorite": False})).status_code == 404
+    assert (await client.delete(path)).status_code == 404
+    assert store.get_task(private, user_id=uid)["is_favorite"] is True
+
+
+async def test_usage_periods_details_and_scope(client, store):
+    url = "/api/users/usage"
+    assert (await client.get(url)).status_code == 401
+    uid = await register(client)
+    first = store.create_task("保留的问题", "done", user_id=uid)
+    second = store.create_task("不要显示的标题", "failed", user_id=uid)
+
+    def trace(tid, agent, kind, tokens):
+        store.add_trace(tid, agent, kind, "", "", "", tokens, 2, tokens + 2, 0.000124, 50)
+
+    trace(first, "planner", "llm", 8)
+    with store._connect() as conn:
+        conn.execute(
+            "UPDATE task_trace SET created_at = date_trunc('month', now(), 'Asia/Shanghai') "
+            "- interval '1 second' WHERE task_id = %s", (first,),
+        )
+    trace(first, "writer", "llm", 18)
+    trace(first, "writer", "tool", 1000)
+    trace(second, "planner", "llm", 28)
+    store.delete_history(second, uid)
+
+    result = await client.get(url, params={"page_size": 1})
+    assert result.status_code == 200
+    assert result.headers["cache-control"] == "private, no-store"
+    page = result.json()
+    assert page["summary"]["total_tokens"] == 60
+    assert page["summary"]["prompt_tokens"] == 54
+    assert page["summary"]["completion_tokens"] == 6
+    assert float(page["summary"]["cost"]) == pytest.approx(0.000372)
+    assert {row["agent"]: row["total_tokens"] for row in page["agents"]} == {"planner": 40, "writer": 20}
+    assert page["has_more"] and len(page["items"]) == 1
+    assert page["items"][0]["task_id"] is None
+    assert page["items"][0]["question"] is None
+    page2 = (await client.get(url + "?page_size=1&page=2")).json()
+    assert page2["items"][0]["task_id"] == first
+    assert page2["items"][0]["total_tokens"] == 30
+    assert page2["summary"] == page["summary"]
+    assert not page2["has_more"]
+    for period in ["month", "today"]:
+        data = (await client.get(url, params={"period": period})).json()
+        assert data["summary"]["total_tokens"] == 50
+        assert sum(row["total_tokens"] for row in data["items"]) == 50
+    assert (await client.get(url + "?page=0")).status_code == 422
+    assert (await client.get(url + "?period=invalid")).status_code == 422
+
+    await register(client, "Bob")
+    empty = (await client.get(url)).json()
+    assert empty["summary"]["total_tokens"] == 0
+    assert not empty["items"] and not empty["agents"]
+
+
+async def test_logout_all_revokes_both_sessions(client):
+    await register(client)
+    first_token = client.headers["Authorization"]
+    first_cookie = client.cookies.get(COOKIE)
+    other = await client.post("/api/auth/login", json={"identifier": "Alice", "password": "test-pass-1"})
+    second_token = "Bearer " + other.json()["access_token"]
+    second_cookie = client.cookies.get(COOKIE)
+    assert (await client.post("/api/auth/logout-all")).status_code == 200
+    assert COOKIE not in client.cookies
+    for token in [first_token, second_token]:
+        assert (await client.get("/api/auth/me", headers={"Authorization": token})).status_code == 401
+    for cookie in [first_cookie, second_cookie]:
+        assert (await client.post("/api/auth/refresh", headers={"Cookie": f"{COOKIE}={cookie}"})).status_code == 401
+    assert (await client.post("/api/auth/login", json={"identifier": "Alice", "password": "test-pass-1"})).status_code == 200
+
+
+async def test_dashboard_timing_scope_and_deleted_titles(client, store):
+    url = "/api/dashboard/"
+    assert (await client.get(url + "overview")).status_code == 401
+    uid = await register(client)
+    tid = store.create_task("private", "pending", user_id=uid)
+    assert store.start_if_pending(tid)
+    with store._connect() as conn:
+        conn.execute("UPDATE research_task SET started_at = now() - interval '3 seconds' WHERE id=%s", (tid,))
+    assert store.cancel_task(tid, 0)
+    assert store.resume_task(tid, 0)
+    assert not store.finish_if_running(tid)
+    with store._connect() as conn:
+        conn.execute("UPDATE research_task SET created_at = now() - interval '3 days' WHERE id=%s", (tid,))
+    assert store.start_if_pending(tid, 1)
+    assert store.finish_if_running(tid, run_id=1)
+    for agent in ("researcher-1", "researcher-2"):
+        store.add_trace(tid, agent, "llm", "", "", "", 8, 2, 0, 0.01, 9000)
+    store.delete_history(tid, uid)
+    store.create_task("failed", "failed", user_id=uid)
+    queued = store.create_task("queued", "pending", user_id=uid)
+    assert store.cancel_task(queued, 0)
+    store.create_task("active", "running", user_id=uid)
+    result = await client.get(url + "overview?period=7d")
+    assert result.headers["cache-control"] == "private, no-store"
+    data = result.json()
+    assert data["summary"]["success"] == 0.5
+    assert data["status"]["done"] == pytest.approx(1 / 3)
+    assert 3000 <= data["summary"]["avg_ms"] < 8000
+    assert not data["estimated"]
+    assert data["summary"]["tokens"] == 20
+    assert data["agents"] == [dict(agent="researcher", tokens=20, cost=0.02, ms=18000)]
+    for suffix in ("?metric=duration", "?metric=tokens", "?metric=cost", "?status=done"):
+        item = (await client.get(url + "ranking" + suffix)).json()["items"][0]
+        assert item["question"] is None and item["task_id"] is None
+    assert (await client.get(url + "overview?period=custom")).status_code == 422
+    past = await client.get(url + "overview?period=custom&start=2000-01-01&end=2000-01-01")
+    assert not past.json()["trends"]
+    await register(client, "Bob")
+    assert not (await client.get(url + "overview")).json()["trends"]
+    assert not (await client.get(url + "ranking")).json()["items"]

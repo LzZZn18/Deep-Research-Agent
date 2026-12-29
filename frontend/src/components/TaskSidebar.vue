@@ -1,7 +1,7 @@
 <script setup>
 import UserMenu from './UserMenu.vue';
 import { useTasksStore } from '../stores/tasks.js';
-import { fmtDate, taskStatusText } from '../lib/format.js';
+import TaskHistory from './TaskHistory.vue';
 
 const store = useTasksStore();
 </script>
@@ -10,27 +10,26 @@ const store = useTasksStore();
   <aside class="sidebar">
     <div class="sidebar-logo">Deep<span class="grad">Research</span></div>
     <button class="btn-new" @click="$router.push('/')">＋ 新研究</button>
+    <RouterLink to="/dashboard" class="analytics-link">
+      <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+        <path d="M3 16h14M5 12V9m5 3V3m5 9V6"/>
+      </svg>
+      数据分析
+    </RouterLink>
     <div v-if="store.queueStats" class="queue-stats">
       <span class="queue-badge">排队 {{ store.queueStats.tasks.pending || 0 }}</span>
       <span class="queue-badge running">进行中 {{ store.queueStats.tasks.running || 0 }}</span>
     </div>
-    <div class="sidebar-title">我的研究</div>
-    <div class="history-list">
-      <div v-if="!store.tasks.length" class="history-empty">暂无历史记录</div>
-      <RouterLink
-        v-for="t in store.tasks"
-        :key="t.id"
-        class="history-item"
-        active-class="active"
-        :to="{ name: 'task', params: { id: t.id } }"
-      >
-        <div class="history-q">{{ t.question }}</div>
-        <div class="history-meta">
-          <span class="dot" :class="t.status"></span>
-          {{ fmtDate(t.created_at) }} · {{ taskStatusText(t.status) }}
-        </div>
-      </RouterLink>
-    </div>
+    <TaskHistory />
     <UserMenu />
   </aside>
 </template>
+
+<style scoped>
+.analytics-link {
+  display: flex; align-items: center; gap: 9px; margin: -8px 0 14px;
+  padding: 9px 12px; border-radius: 9px; color: #485472;
+  text-decoration: none; font-size: 14px; font-weight: 600;
+}
+.analytics-link:hover, .analytics-link.router-link-active { color: var(--blue-dark); background: var(--blue-soft); }
+</style>

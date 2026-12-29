@@ -24,7 +24,8 @@ async function logout() {
        @focusout="!$event.currentTarget.contains($event.relatedTarget) && (open = false)">
     <nav v-if="open" aria-label="账号操作">
       <RouterLink to="/profile" @click="open = false">个人中心</RouterLink>
-      <RouterLink to="/profile#password" @click="open = false">修改密码</RouterLink>
+      <RouterLink to="/profile#usage" @click="open = false">用量中心</RouterLink>
+      <RouterLink to="/profile#password" @click="open = false">账号安全</RouterLink>
       <button :disabled="busy" @click="logout">退出登录</button>
       <span v-if="error" role="alert" class="account-error">{{ error }}</span>
     </nav>

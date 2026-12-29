@@ -1,5 +1,6 @@
 <script setup>
 import { computed, ref } from 'vue';
+import { agentLabel } from '../lib/format.js';
 
 const props = defineProps({ stats: Object });
 const showStats = ref(false);
@@ -15,15 +16,6 @@ const byAgentRows = computed(() => {
     calls: v.calls,
   }));
 });
-
-function agentLabel(a) {
-  if (a === 'planner') return '规划';
-  if (a === 'writer') return '撰写';
-  if (a === 'critic') return '审核';
-  const m = /^researcher-(\d+)$/.exec(a);
-  if (m) return `研究员 ${m[1]}`;
-  return a;
-}
 
 function fmtTokens(n) {
   if (n >= 1000000) return (n / 1000000).toFixed(2) + 'M';

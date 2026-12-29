@@ -1,6 +1,5 @@
 import asyncio
 import json
-from functools import lru_cache
 
 import redis.asyncio as aioredis
 from arq import create_pool
@@ -9,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
 from app.core.config import Settings, get_settings
-from app.rag.store import VectorStore
+from app.core.dependencies import Auth, CurrentUser, get_store
 from app.schemas.research import ResearchRequest
 
 router = APIRouter()
@@ -32,14 +31,6 @@ def _sse(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-@lru_cache
-def get_store() -> VectorStore:
-    s = get_settings()
-    store = VectorStore(s.db_url, s.embedding_dim)
-    store.init_schema()
-    return store
-
-
 async def _enqueue(store, settings, task_id, question, run_id):
     try:
         redis = await _get_redis(settings)
@@ -51,24 +42,24 @@ async def _enqueue(store, settings, task_id, question, run_id):
 
 
 @router.post("/research")
-async def research(req: ResearchRequest, settings: Settings = Depends(get_settings)):
+async def research(req: ResearchRequest, principal: CurrentUser, settings: Settings = Depends(get_settings)):
     if not settings.deepseek_api_key:
         raise HTTPException(status_code=400, detail="DEEPSEEK_API_KEY 未配置，请在 backend/.env 中填写")
     if not settings.tavily_api_key:
         raise HTTPException(status_code=400, detail="TAVILY_API_KEY 未配置，请在 backend/.env 中填写")
 
     store = await asyncio.to_thread(get_store)
-    task_id = await asyncio.to_thread(store.create_task, req.question, "pending")
+    task_id = await asyncio.to_thread(store.create_task, req.question, "pending", user_id=principal.id)
 
     return await _enqueue(store, settings, task_id, req.question, 0)
 
 
 @router.post("/tasks/{task_id}/resume")
-async def resume(task_id: int, settings: Settings = Depends(get_settings)):
+async def resume(task_id: int, principal: CurrentUser, settings: Settings = Depends(get_settings)):
     store = await asyncio.to_thread(get_store)
 
     # 校验：任务存在、未完成/未在跑、且存在可恢复的检查点
-    task = await asyncio.to_thread(store.get_task, task_id)
+    task = await asyncio.to_thread(store.get_task, task_id, user_id=principal.id)
     if task is None:
         raise HTTPException(status_code=404, detail="任务不存在")
     if task["status"] == "done":
@@ -85,9 +76,9 @@ async def resume(task_id: int, settings: Settings = Depends(get_settings)):
 
 
 @router.post("/tasks/{task_id}/cancel")
-async def cancel(task_id: int, run_id: int | None = None):
+async def cancel(task_id: int, principal: CurrentUser, run_id: int | None = None):
     store = await asyncio.to_thread(get_store)
-    task = await asyncio.to_thread(store.get_task, task_id)
+    task = await asyncio.to_thread(store.get_task, task_id, user_id=principal.id)
     if task is None:
         raise HTTPException(status_code=404, detail="任务不存在")
     if run_id is None:
@@ -99,10 +90,10 @@ async def cancel(task_id: int, run_id: int | None = None):
 
 
 @router.get("/tasks/{task_id}/events")
-async def task_events(task_id: int, settings: Settings = Depends(get_settings)):
+async def task_events(task_id: int, principal: CurrentUser, auth: Auth, settings: Settings = Depends(get_settings)):
     """快照 + 同轮次实时事件。定期核对终态，避免漏掉订阅前的结束或排队时的取消。"""
     store = await asyncio.to_thread(get_store)
-    task = await get_task(task_id)
+    task = await get_task(task_id, principal)
     run_id = task["run_id"]
 
     async def event_stream():
@@ -116,6 +107,8 @@ async def task_events(task_id: int, settings: Settings = Depends(get_settings)):
                     check_at = 0
                     while True:
                         if loop.time() >= check_at:
+                            if not await asyncio.to_thread(auth.still_active, principal):
+                                return
                             status = await asyncio.to_thread(store.run_status, task_id, run_id)
                             if status not in ("pending", "running"):
                                 break
@@ -127,7 +120,7 @@ async def task_events(task_id: int, settings: Settings = Depends(get_settings)):
                             if data["event"] == "task_end":
                                 return
         if status == "done":
-            result = await asyncio.to_thread(store.get_task, task_id)
+            result = await asyncio.to_thread(store.get_task, task_id, user_id=principal.id)
             yield _sse("answer", {"content": result["report"] or ""})
         elif status == "failed":
             yield _sse("error", {"message": "研究失败，请重试或从断点恢复"})
@@ -142,33 +135,30 @@ async def task_events(task_id: int, settings: Settings = Depends(get_settings)):
 
 
 @router.get("/queue/stats")
-async def queue_stats(settings: Settings = Depends(get_settings)):
-    """队列与任务状态统计：排队中的 job 数 + 各状态任务数。"""
+async def queue_stats(principal: CurrentUser):
+    """只返回当前用户的任务计数，不暴露全局队列长度。"""
     store = await asyncio.to_thread(get_store)
-    redis = await _get_redis(settings)
-    # arq 0.28 的队列是 zset（zadd 入队），用 zcard 取排队中的 job 数
-    queue_len = await redis.zcard("arq:queue")
-    by_status = await asyncio.to_thread(store.task_status_counts)
-    return {"queue_length": queue_len, "tasks": by_status}
+    counts = await asyncio.to_thread(store.task_status_counts, principal.id)
+    return {"queue_length": counts.get("pending", 0), "tasks": counts}
 
 
 @router.get("/tasks")
-async def list_tasks():
+async def list_tasks(principal: CurrentUser):
     store = await asyncio.to_thread(get_store)
-    return await asyncio.to_thread(store.list_tasks, 50)
+    return await asyncio.to_thread(store.list_tasks, principal.id, 50)
 
 
 @router.get("/tasks/lookup")
-async def lookup_task(question: str):
+async def lookup_task(question: str, principal: CurrentUser):
     store = await asyncio.to_thread(get_store)
-    task = await asyncio.to_thread(store.find_done_task, question)
+    task = await asyncio.to_thread(store.find_done_task, question, principal.id)
     return {"task": task}
 
 
 @router.get("/tasks/{task_id}")
-async def get_task(task_id: int):
+async def get_task(task_id: int, principal: CurrentUser):
     store = await asyncio.to_thread(get_store)
-    task = await asyncio.to_thread(store.get_task, task_id)
+    task = await asyncio.to_thread(store.get_task, task_id, user_id=principal.id)
     if task is None:
         raise HTTPException(status_code=404, detail="任务不存在")
     task["stats"] = await asyncio.to_thread(store.task_stats, task_id)

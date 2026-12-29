@@ -17,5 +17,11 @@ export const useTasksStore = defineStore('tasks', () => {
     if (stats.status === 'fulfilled') queueStats.value = stats.value;
   }
 
-  return { tasks, queueStats, refresh };
+  function clear() {
+    version++;
+    tasks.value = [];
+    queueStats.value = null;
+  }
+
+  return { tasks, queueStats, refresh, clear };
 });

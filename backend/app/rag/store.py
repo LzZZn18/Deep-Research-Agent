@@ -45,7 +45,7 @@ class VectorStore:
     """基于 PostgreSQL + pgvector 的向量存储（方案 C：任务隔离 + 长期库）。
 
     - research_task：顶层任务
-    - source：来源（url 全局唯一，只存一份）
+    - source：来源（url 在用户内唯一，只存一份）
     - chunk：来源切出的片段 + 向量（归 source，不重复）
     - task_source：任务↔来源关联，citation_no 为任务内从 1 起的引用编号
     - source_pool：长期库，来源复用达阈值后晋升，带评分与到期淘汰
@@ -60,9 +60,25 @@ class VectorStore:
 
     def init_schema(self) -> None:
         with self._connect() as conn:
+            # API 和 worker 可能同时启动，串行执行兼容迁移。
+            conn.execute("SELECT pg_advisory_xact_lock(73192215)")
             conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
             conn.execute(
                 f"""
+                CREATE TABLE IF NOT EXISTS users (
+                    id BIGSERIAL PRIMARY KEY,
+                    username VARCHAR(50) NOT NULL,
+                    email VARCHAR(255) NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    avatar_url TEXT,
+                    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                    auth_version INTEGER NOT NULL DEFAULT 0,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    last_login_at TIMESTAMPTZ
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS users_name_key ON users (lower(username));
+                CREATE UNIQUE INDEX IF NOT EXISTS users_email_key ON users (lower(email));
                 CREATE TABLE IF NOT EXISTS research_task (
                     id SERIAL PRIMARY KEY,
                     question TEXT NOT NULL,
@@ -72,9 +88,14 @@ class VectorStore:
                 );
                 CREATE TABLE IF NOT EXISTS source (
                     id SERIAL PRIMARY KEY,
-                    url TEXT UNIQUE NOT NULL,
+                    url TEXT NOT NULL,
                     title TEXT
                 );
+                ALTER TABLE research_task ADD COLUMN IF NOT EXISTS user_id BIGINT REFERENCES users(id);
+                CREATE INDEX IF NOT EXISTS task_owner_time ON research_task (user_id, created_at DESC);
+                ALTER TABLE source ADD COLUMN IF NOT EXISTS user_id BIGINT REFERENCES users(id);
+                ALTER TABLE source DROP CONSTRAINT IF EXISTS source_url_key;
+                CREATE UNIQUE INDEX IF NOT EXISTS source_owner_url ON source (user_id, url) NULLS NOT DISTINCT;
                 CREATE TABLE IF NOT EXISTS chunk (
                     id SERIAL PRIMARY KEY,
                     source_id INTEGER NOT NULL REFERENCES source(id) ON DELETE CASCADE,
@@ -135,24 +156,24 @@ class VectorStore:
             conn.execute("ALTER TABLE task_checkpoint ADD COLUMN IF NOT EXISTS critic_rounds TEXT")
             conn.commit()
 
-    def create_task(self, question: str, status: str = "running") -> int:
+    def create_task(self, question: str, status: str = "running", *, user_id: int | None = None) -> int:
         """创建研究任务，返回 task_id（可指定初始状态，如入队前 pending）。"""
         with self._connect() as conn:
             row = conn.execute(
-                "INSERT INTO research_task (question, status) VALUES (%s, %s) RETURNING id",
-                (question, status),
+                "INSERT INTO research_task (question, status, user_id) VALUES (%s, %s, %s) RETURNING id",
+                (question, status, user_id),
             ).fetchone()
             conn.commit()
         return row[0]
 
-    def find_done_task(self, question: str) -> dict | None:
+    def find_done_task(self, question: str, user_id: int) -> dict | None:
         """查找最近一条相同问题且已完成的任务（用于提示式复用）。"""
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT id, question, status, created_at FROM research_task "
-                "WHERE question = %s AND status = 'done' "
+                "WHERE question = %s AND user_id = %s AND status = 'done' "
                 "ORDER BY created_at DESC LIMIT 1",
-                (question,),
+                (question, user_id),
             ).fetchone()
         if row is None:
             return None
@@ -168,9 +189,13 @@ class VectorStore:
 
         先对任务行加 FOR UPDATE 锁，保证并发 Researcher 下引用编号不重号。
         """
-        conn.execute(
-            "SELECT id FROM research_task WHERE id = %s FOR UPDATE", (task_id,)
-        )
+        owner = conn.execute(
+            "SELECT t.id FROM research_task t JOIN source s ON s.id = %s "
+            "WHERE t.id = %s AND s.user_id IS NOT DISTINCT FROM t.user_id FOR UPDATE OF t",
+            (source_id, task_id),
+        ).fetchone()
+        if not owner:
+            raise ValueError("来源与任务归属不一致")
         conn.execute(
             """
             INSERT INTO task_source (task_id, source_id, citation_no)
@@ -239,12 +264,12 @@ class VectorStore:
         chunks: list[str],
         embeddings: list[list[float]],
     ) -> int:
-        """抓取后入库一个来源：来源全局去重、chunk 幂等重写、关联到任务。返回任务内引用号。"""
+        """抓取后入库一个来源：来源按用户去重、chunk 幂等重写、关联到任务。返回任务内引用号。"""
         with self._connect() as conn:
             source_id = conn.execute(
-                "INSERT INTO source (url, title) VALUES (%s, %s) "
-                "ON CONFLICT (url) DO UPDATE SET title = EXCLUDED.title RETURNING id",
-                (url, title),
+                "INSERT INTO source (url, title, user_id) SELECT %s, %s, user_id FROM research_task WHERE id = %s "
+                "ON CONFLICT (user_id, url) DO UPDATE SET title = EXCLUDED.title RETURNING id",
+                (url, title, task_id),
             ).fetchone()[0]
 
             conn.execute("DELETE FROM chunk WHERE source_id = %s", (source_id,))
@@ -259,11 +284,13 @@ class VectorStore:
             conn.commit()
         return citation_no
 
-    def get_source(self, url: str) -> dict | None:
+    def get_source(self, url: str, task_id: int) -> dict | None:
         """按 url 查来源（抓取缓存用）。返回 {'id', 'title'} 或 None。"""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT id, title FROM source WHERE url = %s", (url,)
+                "SELECT s.id, s.title FROM source s JOIN research_task t "
+                "ON s.user_id IS NOT DISTINCT FROM t.user_id WHERE s.url = %s AND t.id = %s",
+                (url, task_id),
             ).fetchone()
         return {"id": row[0], "title": row[1]} if row else None
 
@@ -317,6 +344,7 @@ class VectorStore:
                 FROM chunk c
                 JOIN source s ON s.id = c.source_id
                 JOIN source_pool p ON p.source_id = c.source_id
+                JOIN research_task t ON t.id = %s AND s.user_id IS NOT DISTINCT FROM t.user_id
                 WHERE p.is_long_term
                   AND (p.expires_at IS NULL OR p.expires_at > now())
                   AND c.source_id NOT IN (SELECT source_id FROM task_source WHERE task_id = %s)
@@ -324,7 +352,7 @@ class VectorStore:
                 ORDER BY c.embedding <=> %s::vector
                 LIMIT %s
                 """,
-                (vec, task_id, vec, LIBRARY_MIN_SIMILARITY, vec, top_k),
+                (vec, task_id, task_id, vec, LIBRARY_MIN_SIMILARITY, vec, top_k),
             ).fetchall()
 
             results = []
@@ -503,28 +531,28 @@ class VectorStore:
             )
             conn.commit()
 
-    def list_tasks(self, limit: int = 50) -> list[dict]:
+    def list_tasks(self, user_id: int, limit: int = 50) -> list[dict]:
         """按时间倒序列出任务（仅元信息，不含报告正文）。"""
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT id, question, status, created_at
-                FROM research_task
+                FROM research_task WHERE user_id = %s
                 ORDER BY created_at DESC
                 LIMIT %s
                 """,
-                (limit,),
+                (user_id, limit),
             ).fetchall()
         return [
             {"id": r[0], "question": r[1], "status": r[2], "created_at": r[3].isoformat()}
             for r in rows
         ]
 
-    def task_status_counts(self) -> dict:
+    def task_status_counts(self, user_id: int) -> dict:
         """按状态统计任务数量（用于队列/状态监控）。"""
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT status, COUNT(*) FROM research_task GROUP BY status"
+                "SELECT status, COUNT(*) FROM research_task WHERE user_id = %s GROUP BY status", (user_id,)
             ).fetchall()
         return {r[0]: r[1] for r in rows}
 
@@ -537,12 +565,13 @@ class VectorStore:
             conn.commit()
             return cur.rowcount
 
-    def get_task(self, task_id: int) -> dict | None:
+    def get_task(self, task_id: int, *, user_id: int | None = None) -> dict | None:
         """返回单个任务详情（问题、状态、报告、引用来源）。"""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT id, question, status, report, created_at, run_id FROM research_task WHERE id = %s",
-                (task_id,),
+                "SELECT id, question, status, report, created_at, run_id FROM research_task "
+                "WHERE id = %s AND user_id IS NOT DISTINCT FROM %s",
+                (task_id, user_id),
             ).fetchone()
             if row is None:
                 return None

@@ -49,7 +49,7 @@ def _truncate(store: VectorStore) -> None:
     with store._connect() as conn:
         conn.execute(
             "TRUNCATE task_checkpoint, task_trace, task_source, source_pool, "
-            "chunk, source, research_task RESTART IDENTITY CASCADE"
+            "chunk, source, research_task, users RESTART IDENTITY CASCADE"
         )
         conn.commit()
 

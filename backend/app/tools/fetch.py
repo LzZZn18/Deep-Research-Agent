@@ -32,7 +32,7 @@ class FetchTool(Tool):
 
     async def run(self, url: str) -> str:
         # 1. 抓取缓存：已入库的来源直接复用，跳过抓取+向量化
-        cached = await asyncio.to_thread(self.store.get_source, url)
+        cached = await asyncio.to_thread(self.store.get_source, url, self.task_id)
         if cached is not None:
             citation_id = await asyncio.to_thread(
                 self.store.link_source, self.task_id, cached["id"]

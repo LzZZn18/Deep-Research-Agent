@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -10,6 +11,18 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    # JWT_SECRET 仅由 API 使用，离线评测无需配置。
+    jwt_secret: SecretStr = SecretStr("")
+    access_minutes: int = Field(default=15, ge=1)
+    refresh_days: int = Field(default=7, ge=1)
+    cookie_secure: bool = False
+
+    def signing_key(self) -> str:
+        key = self.jwt_secret.get_secret_value()
+        if len(key.encode()) < 32:
+            raise RuntimeError("请在 backend/.env 设置至少 32 字节的随机 JWT_SECRET")
+        return key
+
     # DeepSeek
     deepseek_api_key: str = ""
     deepseek_base_url: str = "https://api.deepseek.com"
@@ -19,10 +32,10 @@ class Settings(BaseSettings):
     tavily_api_key: str = ""
 
     # PostgreSQL (pgvector)
-    db_url: str = "postgresql://deepsearch:deepsearch@localhost:5432/deepsearch"
+    db_url: str = "postgresql://deepsearch:deepsearch@127.0.0.1:5432/deepsearch"
 
     # Redis（任务队列）
-    redis_url: str = "redis://localhost:6379/0"
+    redis_url: str = "redis://127.0.0.1:6379/0"
 
     # Embedding（本地 BGE）
     embedding_model: str = "BAAI/bge-small-zh-v1.5"

@@ -8,6 +8,7 @@
 
 ## ✨ 核心特性
 
+- **账号与个人空间**：注册后自动登录，支持用户名或邮箱登录、编辑资料、修改密码和退出。每个账号单独管理任务、历史报告、队列统计、网页缓存和向量库。
 - **多智能体流水线**：`Planner → 并行 Researcher → Writer ⇄ Critic`，Critic 打回后 Writer 改写，直到通过或达到最大轮数。
 - **简单问题快路径**：Planner 判定为事实/定义类问题时直接回答，不搜索、不抓取、不审核，省 Token 省时间。
 - **RAG 检索增强**：网页抓取后切片入库（pgvector），用 BGE 中文 embedding 做语义检索，报告每个结论都标注引用编号 `[n]` 并溯源到真实来源。
@@ -82,21 +83,27 @@ flowchart TB
 | Embedding | fastembed + BGE（`bge-small-zh-v1.5`） | 本地离线推理，零成本；中文效果好，512 维 |
 | 任务队列 | Redis + arq | arq 是 asyncio 原生队列，与 FastAPI 技术栈一致 |
 | 后端 | FastAPI + uvicorn | 异步高性能，原生支持 SSE |
-| 前端 | Vue 3 + Vite | 响应式驱动实时进度，构建快 |
+| 认证 | Argon2id、PyJWT、Redis | 密码哈希、会话撤销与刷新令牌轮换 |
+| 前端 | Vue 3 + Pinia + Vue Router + Vite | 响应式驱动实时进度，构建快 |
 | 导出 | docx / html2pdf.js | 前端直接生成，无需后端渲染 |
 
 ---
 
 ## 🚀 快速开始
 
+### 首次配置
+
+两种运行方式均从 `backend/.env` 读取配置。首次使用时复制 `backend/.env.example` 为 `backend/.env`，已有配置请保留。用以下命令生成随机签名密钥，将输出填到 `JWT_SECRET`。同一部署的所有 API 实例应使用相同的值。更换密钥后需要重新登录。
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+账号功能需要 PostgreSQL 15+（含 pgvector，Compose 使用 16）和 Redis。提交研究任务还需要 `DEEPSEEK_API_KEY` 和 `TAVILY_API_KEY`。不要提交 `backend/.env`。
+
 ### 方式一：Docker 一键启动（推荐）
 
 ```bash
-# 1. 配置密钥
-cp backend/.env.example backend/.env
-# 编辑 backend/.env，填入 DEEPSEEK_API_KEY 和 TAVILY_API_KEY
-
-# 2. 一键启动（db + redis + backend + worker + frontend）
 docker compose up -d --build
 ```
 
@@ -116,7 +123,7 @@ uvicorn app.main:app --reload
 
 # 3. Worker（终端 B）
 cd backend
-.venv/Scripts/python  
+.venv/Scripts/python -m app.worker
 
 # 4. 前端（终端 C）
 cd frontend
@@ -128,13 +135,36 @@ npm run dev
 
 ---
 
+## 账号与数据隔离
+
+首次打开网页会跳转到 `/login`。在 `/register` 输入用户名、邮箱和两次密码，注册成功后会自动登录。用户名为 2 至 50 个字母、汉字、数字、下划线或短横线，密码为 8 至 128 个字符。用户名和邮箱分别忽略大小写判重。本版本不发送邮件，也不提供邮箱验证或找回密码。
+
+- 侧栏底部的账号菜单可进入 `/profile` 编辑用户名和邮箱、修改密码或退出登录。退出会撤销当前会话，改密会让所有设备的旧会话失效。退出不会取消已提交的后台研究。
+- API 和 Worker 自动补齐表结构。升级前请备份数据库，待在途任务结束后同步更新两个服务。旧任务和旧来源的 `user_id` 保留为空，不会自动分给新账号。旧数据仍在数据库中，网页仅列出登录账号的任务。
+- 任务详情 `/tasks/:id` 支持刷新恢复。任务查询、进度流、取消和续跑均校验归属，访问其他用户的任务返回 404。来源按用户和 URL 去重，长期库只在同一账号内复用。
+- 本地使用 Vite 或 Nginx 同源代理 `/api`。Compose 默认只将数据库、Redis 和 API 端口映射至本机，网页入口为 80 端口。HTTPS 部署设置 `COOKIE_SECURE=true`。
+
+### 调用接口
+
+`/api/auth` 下的写请求需带 `X-Requested-With: DeepResearch`。注册、登录、刷新成功时返回 `access_token` 和用户资料，同时写入仅限 `/api/auth` 的 HttpOnly、SameSite=Strict 刷新 Cookie。客户端仅在内存中保存访问令牌。需要认证的请求（含任务 SSE）通过 `Authorization: Bearer <access_token>` 传递令牌。
+
+| 方法 | 路径 | 输入与行为 |
+|---|---|---|
+| POST | `/api/auth/register` | `username`、`email`、`password`，注册并登录 |
+| POST | `/api/auth/login` | `identifier`（用户名或邮箱）、`password` |
+| POST | `/api/auth/refresh` | 携带刷新 Cookie，原刷新令牌仅可成功轮换一次 |
+| POST | `/api/auth/logout` | 携带刷新 Cookie，撤销当前会话 |
+| GET | `/api/auth/me` | 返回当前账号资料 |
+| PUT | `/api/auth/profile` | 提交 `username` 和 `email` |
+| PUT | `/api/auth/password` | 提交 `current_password` 和 `new_password` |
+
 ## 🧪 运行测试
 
-测试不调用真实 LLM、不联网，用假的 provider 与工具验证编排逻辑，零成本、秒级跑完。
+后端测试使用独立的 `deepsearch_test` 数据库，测试前后会清空该库中的项目表。会话测试使用独立的随机 Redis 键前缀。测试不会调用真实 LLM 或搜索服务。前端测试使用 Node.js 20+。
 
 ```bash
 # 1. 启动数据库（测试会自动创建独立的 deepsearch_test 库，不污染开发数据）
-docker compose up -d db
+docker compose up -d db redis
 
 # 2. 安装测试依赖
 cd backend
@@ -143,12 +173,20 @@ pip install -r requirements-dev.txt
 # 3. 运行
 python -m pytest          # 全量
 python -m pytest -v       # 详细输出
+
+# 4. 前端状态测试、Vue 页面测试与生产构建
+cd ../frontend
+npm ci
+npm test
+npm run build
 ```
 
 覆盖范围：
 
 | 文件 | 覆盖 |
 |------|------|
+| `tests/test_auth.py` | 注册、登录、资料、改密、轮换、登录限流、任务与来源隔离 |
+| `tests/test_cancellation.py` | 取消、断点续跑和并发收尾 |
 | `tests/test_store.py` | 状态机（`start_if_pending` / `finish_if_running` 的条件更新）、断点往返、引用编号复用、僵尸任务清理 |
 | `tests/test_pipeline.py` | 用 `FakeProvider` 冒充 LLM，跑通 Planner→Researcher→Writer⇄Critic 全链路、简单问题快路径、工具调用循环 |
 
@@ -202,6 +240,9 @@ python eval/run_eval.py --skip-judge # 只跑流水线 + 引用校验，不做 L
 
 | 变量 | 说明 |
 |------|------|
+| `JWT_SECRET` | API 签名密钥，至少 32 字节的随机值 |
+| `ACCESS_MINUTES` / `REFRESH_DAYS` | 访问令牌有效期和刷新令牌轮换后的有效期，默认 15 分钟和 7 天 |
+| `COOKIE_SECURE` | HTTPS 环境设为 true，本地 HTTP 默认 false |
 | `DEEPSEEK_API_KEY` | DeepSeek API 密钥（必填） |
 | `TAVILY_API_KEY` | Tavily 搜索密钥（必填） |
 | `DB_URL` | PostgreSQL 连接串（默认本机 pgvector） |
@@ -224,7 +265,8 @@ DeepSearch/
 │   ├── app/
 │       ├── main.py            # FastAPI 入口
 │       ├── worker.py          # arq 后台 worker（消费队列、跑流水线）
-│       ├── api/tasks.py       # REST + SSE 端点
+│       ├── api/               # auth.py 账号、tasks.py 研究任务与 SSE
+│       ├── repositories/      # 用户读写
 │       ├── agent/
 │       │   ├── orchestrator.py # 流水线编排 + 断点恢复
 │       │   ├── loop.py         # 手写 tool-calling 循环
@@ -246,7 +288,10 @@ DeepSearch/
 │   └── tests/               # 单元测试（pytest）
 ├── frontend/
 │   └── src/
-│       ├── App.vue             # 主界面（研究 + 历史）
+│       ├── App.vue             # 页面布局
+│       ├── views/              # 登录、注册、个人中心、研究与任务详情
+│       ├── router/             # 路由与登录守卫
+│       ├── stores/             # Pinia 账号与任务状态
 │       ├── components/MarkdownView.vue
 │       └── lib/                # sse.js（SSE 客户端）、export.js（导出）
 └── docker-compose.yml          # db + redis + backend + worker + frontend
@@ -268,7 +313,7 @@ DeepSearch/
 
 ### 3. 实时进度（Redis pub/sub + SSE）
 
-worker 把每个进度事件 `PUBLISH` 到 `task:{id}` 频道，后端 SSE 端点先补发一份**快照**（让晚连入的客户端重建当前进度），再订阅频道转发增量事件。前端 SSE 断线时自动降级回轮询兜底。
+worker 把每个进度事件 `PUBLISH` 到 `task:{id}:{run_id}` 频道，后端 SSE 端点先补发一份**快照**（让晚连入的客户端重建当前进度），再订阅频道转发增量事件。前端 SSE 断线时自动降级回轮询兜底。
 
 ### 4. 任务队列（arq）
 

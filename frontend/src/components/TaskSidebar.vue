@@ -1,4 +1,5 @@
 <script setup>
+import UserMenu from './UserMenu.vue';
 import { useTasksStore } from '../stores/tasks.js';
 import { fmtDate, taskStatusText } from '../lib/format.js';
 
@@ -13,7 +14,7 @@ const store = useTasksStore();
       <span class="queue-badge">排队 {{ store.queueStats.tasks.pending || 0 }}</span>
       <span class="queue-badge running">进行中 {{ store.queueStats.tasks.running || 0 }}</span>
     </div>
-    <div class="sidebar-title">历史记录</div>
+    <div class="sidebar-title">我的研究</div>
     <div class="history-list">
       <div v-if="!store.tasks.length" class="history-empty">暂无历史记录</div>
       <RouterLink
@@ -30,5 +31,6 @@ const store = useTasksStore();
         </div>
       </RouterLink>
     </div>
+    <UserMenu />
   </aside>
 </template>

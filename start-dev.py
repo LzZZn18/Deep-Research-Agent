@@ -75,7 +75,7 @@ def main() -> int:
         warn("未找到 docker，请先安装并启动 Docker Desktop。")
         return 1
     if not os.path.exists(os.path.join(BACKEND, ".env")):
-        warn("backend/.env 不存在，请复制 backend/.env.example 并填入密钥。")
+        warn("backend/.env 不存在，请复制 backend/.env.example 并填入 JWT_SECRET 和 API 密钥。")
     venv_py = find_venv_python()
     if not os.path.exists(os.path.join(BACKEND, ".venv")):
         warn("backend/.venv 不存在，请先创建虚拟环境并安装依赖。")
@@ -102,7 +102,7 @@ def main() -> int:
     print("  [3/5] 启动后端（uvicorn :8000）...")
     launch(
         "backend",
-        [venv_py, "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"],
+        [venv_py, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000"],
         BACKEND,
     )
 

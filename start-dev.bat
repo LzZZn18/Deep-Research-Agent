@@ -11,7 +11,7 @@ echo.
 rem ---- preflight checks (non-blocking warnings) ----
 if not exist "%~dp0backend\.env" (
     echo  [WARN] backend\.env not found.
-    echo         Copy backend\.env.example to backend\.env and fill in API keys.
+    echo         Copy backend\.env.example to backend\.env and fill in JWT_SECRET and API keys.
     echo.
 )
 if not exist "%~dp0backend\.venv\Scripts\python.exe" (
@@ -39,7 +39,7 @@ timeout /t 3 /nobreak >nul
 
 rem ---- 3. Backend (uvicorn) ----
 echo  [3/5] Starting backend (uvicorn) on :8000 ...
-start "DeepResearch Backend" /d "%~dp0backend" cmd /k ".venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8000"
+start "DeepResearch Backend" /d "%~dp0backend" cmd /k ".venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000"
 
 rem ---- 4. Worker (consumes the research queue) ----
 echo  [4/5] Starting worker ...

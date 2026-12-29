@@ -1,3 +1,4 @@
+import { useAuthStore } from '../stores/auth.js';
 import { fetchEventSource } from '@microsoft/fetch-event-source';
 
 export function subscribeEvents(taskId, onEvent, onDisconnect) {
@@ -5,6 +6,7 @@ export function subscribeEvents(taskId, onEvent, onDisconnect) {
   const { signal } = controller;
   fetchEventSource('/api/tasks/' + taskId + '/events', {
     signal,
+    fetch: useAuthStore().authorizedFetch,
     openWhenHidden: true,
     onopen(response) {
       if (!response.ok) throw new Error('HTTP ' + response.status);

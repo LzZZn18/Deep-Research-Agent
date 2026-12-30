@@ -2,13 +2,13 @@
 import { computed, ref } from 'vue';
 import { fmtElapsed } from '../lib/format.js';
 
-const props = defineProps({ progress: Object, elapsed: Number });
+const props = defineProps({ progress: Object, elapsed: Number, skipReview: Boolean });
 const showTools = ref(false);
 const stages = computed(() => ['规划', '研究', '撰写', '审核', '完成'].map((label, i) => ({
-  label,
+  label, index: i,
   status: i < props.progress.step ? 'done'
     : i === props.progress.step && props.elapsed != null ? 'active' : 'pending',
-})));
+})).filter(s => !props.skipReview || s.index !== 3));
 
 function statusLabel(status) {
   return { done: '完成', running: '研究中', pending: '待开始', stopped: '已中断' }[status];

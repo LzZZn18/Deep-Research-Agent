@@ -62,6 +62,10 @@ export function useTask(id) {
         return;
       }
       if (event === 'plan_start' || event === 'plan') task.value.status = 'running';
+      if (event === 'plan' && data.research_config) {
+        task.value.resolved_mode = data.resolved_mode;
+        task.value.research_config = data.research_config;
+      }
       if (event === 'answer_chunk') {
         chunks += data.content || '';
         frame ??= requestAnimationFrame(() => {
@@ -102,7 +106,8 @@ export function useTask(id) {
     error.value = '';
     try {
       if (kind === 'restart') {
-        const result = await createResearch(task.value.question);
+        const result = await createResearch(task.value.question,
+          task.value.research_config ? task.value.research_mode : 'auto', task.value.research_config?.options);
         return disposed ? null : result.task_id;
       }
       const endpoint = kind === 'cancel' ? '/cancel?run_id=' + task.value.run_id : '/resume';

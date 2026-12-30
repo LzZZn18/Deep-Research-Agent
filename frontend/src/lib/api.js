@@ -5,6 +5,6 @@ export async function request(path, init) {
   return readResponse(await useAuthStore().authorizedFetch('/api' + path, init));
 }
 
-export function createResearch(question) {
-  return request('/research', jsonBody({ question }));
+export function createResearch(question, research_mode = 'auto', options = {}) {
+  return request('/research', jsonBody({ question, research_mode, options }));
 }

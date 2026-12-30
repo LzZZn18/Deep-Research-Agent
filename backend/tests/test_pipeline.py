@@ -162,3 +162,42 @@ async def test_final_call_is_recorded_when_budget_exceeded(store, research_plan,
             researcher_steps=5,
         )
     assert store.task_stats(tid)["total_tokens"] == 30
+
+
+@pytest.mark.parametrize("mode,choice,expected,n,rounds", [
+    ("quick", "simple", "quick", 2, 0),
+    ("auto", "deep", "deep", 8, 3),
+    ("auto", "unknown", "standard", 4, 1),
+    ("auto", "simple", "simple", 0, 0),
+])
+async def test_strategy_resume(store, mode, choice, expected, n, rounds):
+    from app.core.research_strategy import Options, snapshot
+
+    class Planner(FakeProvider):
+        async def chat(self, messages, tools):
+            prompt = messages[0]["content"]
+            if "规划者" in prompt:
+                return LLMResponse(content=json.dumps(self._planner_json))
+            if "审核者" in prompt:
+                return LLMResponse(content='{"approved":true}')
+            return LLMResponse(content="evidence")
+
+        async def stream(self, messages, tools):
+            assert "英文" in messages[0]["content"]
+            yield StreamChunk(delta="report", usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2})
+
+    provider = Planner(dict(complexity="simple" if choice == "simple" else "research",
+                            mode=choice, direct_answer="direct", sub_questions=list("abcdefghi")))
+    config = snapshot(mode, Options(language="en"))
+    tid = store.create_task("question", research_mode=mode, research_config=config)
+    args = (provider, store, [], "question", tid, 1, 0, 1)
+    result = await run_deep_research(*args)
+    assert result == ("direct" if expected == "simple" else "report")
+    task = store.get_task(tid)
+    assert task["resolved_mode"] == expected
+    assert task["research_config"]["max_critic_rounds"] == rounds
+    assert len(store.load_checkpoint(tid)["plan"]["sub_questions"]) == n
+    assert store.cancel_task(tid, 0) and store.resume_task(tid, 0) and store.start_if_pending(tid, 1)
+    assert await run_deep_research(*args, run_id=1) == result
+    assert store.get_task(tid)["research_config"] == task["research_config"]
+    assert sum(t["agent"] == "planner" for t in store.list_trace(tid)) == 1

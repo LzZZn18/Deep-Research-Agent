@@ -16,7 +16,7 @@ CALLS = """
       AND tr.created_at >= %(start)s AND tr.created_at < %(end)s
 """
 TASKS = """
-    SELECT t.id, t.status, COALESCE(t.finished_at, t.updated_at)::date AS day,
+    SELECT t.id, t.status, COALESCE(t.resolved_mode, t.research_mode) AS strategy, COALESCE(t.finished_at, t.updated_at)::date AS day,
            t.duration_ms IS NULL OR t.duration_estimated AS estimated,
            COALESCE(t.duration_ms, GREATEST(0, EXTRACT(EPOCH FROM t.updated_at - t.created_at)*1000)::bigint) AS ms
     FROM research_task t
@@ -79,8 +79,24 @@ def overview(conn, params):
                 target['ms'] += row['ms']
                 target['longest'] = max(target['longest'], row['longest'])
                 estimated |= row['estimated']
+    # 耗时与成功率按终态时间，平均消耗按区间内产生调用的任务计算。
+    comparison = conn.execute(f"""
+        WITH tasks AS ({TASKS}), calls AS ({CALLS}),
+        outcomes AS (
+            SELECT strategy, AVG(ms) FILTER (WHERE status='done') AS avg_ms,
+                   AVG((status='done')::int) FILTER (WHERE status!='cancelled') AS success
+            FROM tasks GROUP BY strategy
+        ), usage AS (
+            SELECT COALESCE(t.resolved_mode, t.research_mode) AS strategy,
+                   SUM(c.tokens) / COUNT(DISTINCT t.id)::numeric AS avg_tokens,
+                   SUM(c.cost) / COUNT(DISTINCT t.id) AS avg_cost
+            FROM calls c JOIN research_task t ON t.id=c.task_id GROUP BY strategy
+        )
+        SELECT strategy, avg_ms, success, avg_tokens, avg_cost
+        FROM outcomes FULL JOIN usage USING (strategy) ORDER BY strategy
+    """, params).fetchall()
     ended = sum(total[k] for k in ('done', 'failed', 'cancelled'))
-    return dict(summary=summarize(total), agents=agents, estimated=estimated,
+    return dict(comparison=comparison, summary=summarize(total), agents=agents, estimated=estimated,
                 trends=[dict(day=day, **summarize(daily[day])) for day in sorted(daily)],
                 modes={mode: summarize(groups[mode])['avg_ms'] for mode in ('simple', 'research')},
                 status={k: total[k] / ended if ended else None for k in ('done', 'failed', 'cancelled')})

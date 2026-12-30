@@ -336,3 +336,29 @@ async def test_dashboard_timing_scope_and_deleted_titles(client, store):
     await register(client, "Bob")
     assert not (await client.get(url + "overview")).json()["trends"]
     assert not (await client.get(url + "ranking")).json()["items"]
+
+
+async def test_research_options_history_and_comparison(client, store):
+    uid = await register(client)
+    base = {"question": "question", "research_mode": "deep"}
+    for bad in ({"max_sub_questions": 9}, {"max_critic_rounds": -1}, {"language": "other"},
+                {"researcher_steps": 999}, {"max_critic_rounds": False}):
+        assert (await client.post("/api/research", json=dict(base, options=bad))).status_code == 422
+    assert (await client.post("/api/research", json=dict(base, research_mode="simple"))).status_code == 422
+    options = dict(max_sub_questions=2, max_critic_rounds=0, language="en")
+    tid = (await client.post("/api/research", json=dict(base, options=options))).json()["task_id"]
+    task = (await client.get(f"/api/tasks/{tid}")).json()
+    assert task["resolved_mode"] == "deep"
+    config = task["research_config"]
+    assert config["max_sub_questions"] == 2 and config["max_critic_rounds"] == 0
+    assert config["researcher_steps"] == 8 and config["language"] == "en"
+    store.create_task("legacy", "done", user_id=uid)
+    store.start_if_pending(tid)
+    store.add_trace(tid, "writer", "llm", "", "", "", 10, 5, 15, 0.02, 50)
+    store.finish_if_running(tid)
+    history = (await client.get("/api/tasks?mode=deep&q=ques")).json()
+    assert [r["id"] for r in history["items"]] == [tid]
+    assert (await client.get("/api/tasks?mode=legacy")).json()["total"] == 1
+    rows = (await client.get("/api/dashboard/overview")).json()["comparison"]
+    deep = next(r for r in rows if r["strategy"] == "deep")
+    assert deep["success"] == 1 and deep["avg_tokens"] == 15 and float(deep["avg_cost"]) == 0.02

@@ -6,6 +6,7 @@ import { jsonBody } from '../lib/http.js';
 export const useTasksStore = defineStore('tasks', () => {
   const tasks = ref([]);
   const queueStats = ref(null);
+  const mode = ref('');
   const query = ref('');
   const favoritesOnly = ref(false);
   const page = ref(1);
@@ -19,6 +20,7 @@ export const useTasksStore = defineStore('tasks', () => {
   async function loadHistory() {
     const current = ++version;
     const params = new URLSearchParams({ page: page.value, page_size: 10 });
+    if (mode.value) params.set('mode', mode.value);
     if (query.value) params.set('q', query.value);
     if (favoritesOnly.value) params.set('favorites_only', 'true');
     loading.value = true;
@@ -76,12 +78,12 @@ export const useTasksStore = defineStore('tasks', () => {
     statsVersion++;
     tasks.value = [];
     queueStats.value = null;
-    query.value = error.value = '';
+    mode.value = query.value = error.value = '';
     total.value = 0;
     page.value = pages.value = 1;
     favoritesOnly.value = loading.value = false;
   }
 
-  return { tasks, queueStats, query, favoritesOnly, page, pages, total, loading, error,
+  return { tasks, queueStats, mode, query, favoritesOnly, page, pages, total, loading, error,
     refresh, clear, loadHistory, browse, setFavorite, remove };
 });

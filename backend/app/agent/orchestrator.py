@@ -12,6 +12,7 @@ from app.agent.prompts import (
 )
 from app.core.config import get_settings
 from app.core.cost import compute_cost
+from app.core.research_strategy import PLAN_FORMAT, output_prompt, planner_prompt, resolve
 from app.core.llm.base import LLMProvider
 from app.rag.store import VectorStore
 from app.tools.base import Tool
@@ -183,20 +184,43 @@ async def run_deep_research(
         if emit:
             await emit("trace", ev)
 
+    strategy = await asyncio.to_thread(store.task_strategy, task_id, run_id)
+    if not strategy:
+        raise RuntimeError("当前任务轮次已结束")
+    mode, resolved_mode, config = strategy
+    writer_prompt, researcher_prompt, critic_prompt = WRITER_PROMPT, RESEARCHER_PROMPT, CRITIC_PROMPT
+
     # 1. Planner：判断复杂度 + 拆子问题（已完成则从检查点恢复）
     if stage == "created":
-        plan_text = await _chat(provider, PLANNER_PROMPT, question, trace=record, label="planner")
+        prompt = planner_prompt(mode, config) + PLAN_FORMAT if config else PLANNER_PROMPT
+        plan_text = await _chat(provider, prompt, question, trace=record, label="planner")
         plan = _extract_json(plan_text)
+        if config:
+            resolved_mode, config, plan = resolve(mode, config, plan, question)
         await asyncio.to_thread(
             store.save_checkpoint, task_id, "planned",
             plan=plan, critic_rounds=critic_rounds, used_tokens=used_tokens, run_id=run_id,
+            strategy=(resolved_mode, config) if config else None,
         )
+
+    if config:
+        max_sub_questions = config["max_sub_questions"]
+        researcher_steps = config["researcher_steps"]
+        max_critic_rounds = config["max_critic_rounds"]
+        writer_prompt += output_prompt(config)
+        critic_prompt += output_prompt(config) + " 以上要求适用于被审核报告，裁决仍须输出 JSON。"
+        researcher_prompt = RESEARCHER_PROMPT.replace("3~5 步", f"{researcher_steps} 步")
+        if resolved_mode == "quick":
+            researcher_prompt = researcher_prompt.replace("2~3 个来源", "1 个来源")
+        elif resolved_mode == "deep":
+            researcher_prompt += "\n优先查找一手资料，交叉核对多个来源，明确标记矛盾与不确定性。"
 
     complexity = plan.get("complexity", "research")  # 默认 research（安全侧）
     direct_answer = (plan.get("direct_answer") or "").strip()
 
     if emit:
-        await emit("plan", {"complexity": complexity, "sub_questions": plan.get("sub_questions", [])})
+        await emit("plan", {"complexity": complexity, "sub_questions": plan.get("sub_questions", []),
+                           "resolved_mode": resolved_mode, "research_config": config})
 
     # 2. 快路径：简单问题直接回答，不搜、不抓、不审
     if complexity == "simple" and direct_answer:
@@ -217,7 +241,8 @@ async def run_deep_research(
                 query=f"请研究以下子问题：{sub_q}",
                 max_steps=researcher_steps,
                 emit=emit,
-                system_prompt=RESEARCHER_PROMPT,
+                system_prompt=researcher_prompt,
+                reserve_summary=bool(config),
                 trace=record,
                 label=f"researcher-{idx + 1}",
             )
@@ -256,7 +281,7 @@ async def run_deep_research(
     if stage not in ("writing",):
         draft, chunks = await _writer_stream(
             provider,
-            WRITER_PROMPT,
+            writer_prompt,
             _writer_input(question, sub_questions, findings_text, citations_text),
             trace=record,
             label="writer",
@@ -268,12 +293,14 @@ async def run_deep_research(
             critic_rounds=critic_rounds, used_tokens=used_tokens, run_id=run_id,
         )
 
+    if critic_rounds and critic_rounds[-1].get("approved"):
+        max_critic_rounds = critic_round
     for r in range(critic_round, max_critic_rounds):
         if emit:
             await emit("critic_start", {"round": r + 1})
         verdict_text = await _chat(
             provider,
-            CRITIC_PROMPT,
+            critic_prompt,
             f"原问题：{question}\n\n引用表：\n{citations_text or '(无)'}\n\n报告：\n{draft}",
             trace=record,
             label="critic",
@@ -295,7 +322,7 @@ async def run_deep_research(
             await emit("writer_rewrite", {"round": r + 1, "feedback": feedback})
         draft, chunks = await _writer_stream(
             provider,
-            WRITER_PROMPT,
+            writer_prompt,
             _writer_input(
                 question,
                 sub_questions,

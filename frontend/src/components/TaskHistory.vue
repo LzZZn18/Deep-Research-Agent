@@ -3,6 +3,7 @@ import { onUnmounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useTasksStore } from '../stores/tasks.js';
 import { fmtDate, taskStatusText } from '../lib/format.js';
+import { labels, modes, modeName } from '../lib/strategy.js';
 import { isActive } from '../lib/progress.js';
 
 const store = useTasksStore();
@@ -58,6 +59,10 @@ async function change(task, remove = false) {
   <div class="history-filters" aria-label="历史记录筛选">
     <button :aria-pressed="!store.favoritesOnly" @click="browse(1, false)">全部</button>
     <button :aria-pressed="store.favoritesOnly" @click="browse(1, true)">已收藏</button>
+    <select v-model="store.mode" aria-label="按选择的研究模式筛选" @change="browse()">
+      <option value="">所有模式</option>
+      <option v-for="key in [...Object.keys(modes), 'legacy']" :key="key" :value="key">{{ labels[key] }}</option>
+    </select>
     <span aria-live="polite">共 {{ store.total }} 条</span>
   </div>
   <div v-if="actionError || store.error" class="history-error" role="alert">
@@ -73,6 +78,7 @@ async function change(task, remove = false) {
          @keydown.esc="confirming = null">
       <RouterLink :to="{ name: 'task', params: { id: task.id } }" :title="task.question">
         <div class="history-q">{{ task.question }}</div>
+        <small>{{ modeName(task) }}</small>
         <div class="history-meta">
           <span class="dot" :class="task.status"></span>
           {{ fmtDate(task.created_at) }} · {{ taskStatusText(task.status) }}
@@ -136,7 +142,9 @@ svg { width: 16px; height: 16px; stroke: currentColor; stroke-width: 1.7; fill: 
 .history-search { gap: 7px; border: 1px solid var(--border); border-radius: 9px; padding: 0 10px; }
 .history-search:focus-within { border-color: var(--blue); box-shadow: 0 0 0 2px var(--blue-soft); }
 input { flex: 1; min-width: 0; border: none; outline: none; background: none; font: inherit; font-size: 13px; padding: 9px 0; }
-.history-filters { margin: 9px 0 6px; }
+.history-filters select { max-width: 76px; border: 0; color: #475878; background: transparent; font: inherit; cursor: pointer; }
+.history-item small { font-size: 11px; color: var(--blue-dark); }
+.history-filters { flex-wrap: wrap; margin: 9px 0 6px; }
 .history-filters span { margin-left: auto; padding-right: 5px; }
 .history-item { position: relative; padding: 0; cursor: auto; }
 .history-item a { display: block; padding: 10px; text-decoration: none; }

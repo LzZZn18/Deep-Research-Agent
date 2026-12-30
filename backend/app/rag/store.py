@@ -154,6 +154,9 @@ class VectorStore:
             conn.execute("ALTER TABLE research_task ADD COLUMN IF NOT EXISTS report TEXT")
             conn.execute("ALTER TABLE research_task ADD COLUMN IF NOT EXISTS run_id INTEGER NOT NULL DEFAULT 0")
             conn.execute("""
+                ALTER TABLE research_task ADD COLUMN IF NOT EXISTS research_mode VARCHAR NOT NULL DEFAULT 'legacy';
+                ALTER TABLE research_task ADD COLUMN IF NOT EXISTS resolved_mode VARCHAR;
+                ALTER TABLE research_task ADD COLUMN IF NOT EXISTS research_config JSONB;
                 ALTER TABLE research_task ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;
                 ALTER TABLE research_task ADD COLUMN IF NOT EXISTS finished_at TIMESTAMPTZ;
                 ALTER TABLE research_task ADD COLUMN IF NOT EXISTS duration_ms BIGINT;
@@ -167,12 +170,16 @@ class VectorStore:
             conn.execute("ALTER TABLE task_checkpoint ADD COLUMN IF NOT EXISTS critic_rounds TEXT")
             conn.commit()
 
-    def create_task(self, question: str, status: str = "running", *, user_id: int | None = None) -> int:
+    def create_task(self, question: str, status: str = "running", *, user_id: int | None = None,
+                    research_mode: str = "legacy", research_config: dict | None = None) -> int:
         """创建研究任务，返回 task_id（可指定初始状态，如入队前 pending）。"""
         with self._connect() as conn:
             row = conn.execute(
-                "INSERT INTO research_task (question, status, user_id) VALUES (%s, %s, %s) RETURNING id",
-                (question, status, user_id),
+                """INSERT INTO research_task (question, status, user_id, research_mode, resolved_mode, research_config)
+                   VALUES (%s, %s, %s, %s, %s, %s::jsonb) RETURNING id""",
+                (question, status, user_id, research_mode,
+                 None if research_mode in ("legacy", "auto") else research_mode,
+                 json.dumps(research_config) if research_config else None),
             ).fetchone()
             conn.commit()
         return row[0]
@@ -181,7 +188,7 @@ class VectorStore:
         """查找最近一条相同问题且已完成的任务（用于提示式复用）。"""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT id, question, status, created_at FROM research_task "
+                "SELECT id, question, status, created_at, research_mode, research_config FROM research_task "
                 "WHERE question = %s AND user_id = %s AND status = 'done' AND deleted_at IS NULL "
                 "ORDER BY created_at DESC, id DESC LIMIT 1",
                 (question, user_id),
@@ -193,6 +200,7 @@ class VectorStore:
             "question": row[1],
             "status": row[2],
             "created_at": row[3].isoformat(),
+            "research_mode": row[4], "options": (row[5] or {}).get("options", {}),
         }
 
     def _assign_citation(self, conn, task_id: int, source_id: int) -> int:
@@ -479,6 +487,13 @@ class VectorStore:
             conn.commit()
         return row is not None
 
+    def task_strategy(self, task_id: int, run_id: int):
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT research_mode, resolved_mode, research_config FROM research_task "
+                "WHERE id = %s AND run_id = %s AND status = 'running'", (task_id, run_id),
+            ).fetchone()
+
     def save_checkpoint(
         self,
         task_id: int,
@@ -490,6 +505,7 @@ class VectorStore:
         critic_rounds: list | None = None,
         used_tokens: int = 0,
         run_id: int = 0,
+        strategy: tuple[str, dict] | None = None,
     ) -> None:
         """保存/更新任务断点检查点（plan/findings 存 JSON 字符串）。"""
         with self._connect() as conn:
@@ -499,6 +515,11 @@ class VectorStore:
                 (task_id, run_id),
             ).fetchone():
                 return
+            if strategy:
+                conn.execute(
+                    "UPDATE research_task SET resolved_mode = %s, research_config = %s::jsonb WHERE id = %s",
+                    (strategy[0], json.dumps(strategy[1]), task_id),
+                )
             conn.execute(
                 """
                 INSERT INTO task_checkpoint
@@ -557,10 +578,13 @@ class VectorStore:
             conn.commit()
 
     def task_history(self, user_id: int, page: int, page_size: int,
-                     query: str = "", favorites_only: bool = False) -> dict:
+                     query: str = "", favorites_only: bool = False, mode: str | None = None) -> dict:
         """同一快照内计数、校正页码并返回元信息。关键词按字面值匹配。"""
         where = "user_id = %s AND deleted_at IS NULL"
         params = [user_id]
+        if mode:
+            where += " AND research_mode = %s"
+            params.append(mode)
         if favorites_only:
             where += " AND is_favorite"
         if query:
@@ -572,13 +596,13 @@ class VectorStore:
             pages = max(1, (total + page_size - 1) // page_size)
             page = min(page, pages)
             rows = conn.execute(
-                f"SELECT id, question, status, created_at, is_favorite FROM research_task WHERE {where} "
+                f"SELECT id, question, status, created_at, is_favorite, research_mode, resolved_mode FROM research_task WHERE {where} "
                 "ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s",
                 [*params, page_size, (page - 1) * page_size],
             ).fetchall()
         items = [
             {"id": r[0], "question": r[1], "status": r[2], "created_at": r[3].isoformat(),
-             "is_favorite": r[4]} for r in rows
+             "is_favorite": r[4], "research_mode": r[5], "resolved_mode": r[6]} for r in rows
         ]
         return {"items": items, "total": total, "page": page, "page_size": page_size, "pages": pages}
 
@@ -635,7 +659,8 @@ class VectorStore:
         """返回单个任务详情（问题、状态、报告、引用来源）。"""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT id, question, status, report, created_at, run_id, is_favorite FROM research_task "
+                "SELECT id, question, status, report, created_at, run_id, is_favorite, "
+                "research_mode, resolved_mode, research_config FROM research_task "
                 "WHERE id = %s AND user_id IS NOT DISTINCT FROM %s AND deleted_at IS NULL",
                 (task_id, user_id),
             ).fetchone()
@@ -659,6 +684,7 @@ class VectorStore:
             "created_at": row[4].isoformat(),
             "run_id": row[5],
             "is_favorite": row[6],
+            "research_mode": row[7], "resolved_mode": row[8], "research_config": row[9],
             "sources": [{"citation_id": r[0], "title": r[1], "url": r[2]} for r in sources],
         }
 

@@ -4,6 +4,11 @@ import { useRouter } from 'vue-router';
 import { createResearch, request } from '../lib/api.js';
 import { useTasksStore } from '../stores/tasks.js';
 
+import ResearchSettings from '../components/ResearchSettings.vue';
+import { defaults, sameSettings } from '../lib/strategy.js';
+
+const mode = ref('auto');
+const options = ref(defaults());
 const router = useRouter();
 const store = useTasksStore();
 const question = ref('');
@@ -20,10 +25,10 @@ async function submit() {
   try {
     const match = await request('/tasks/lookup?question=' + encodeURIComponent(q)).catch(() => null);
     if (disposed) return;
-    const reuse = match?.task && window.confirm(
+    const reuse = sameSettings(match?.task, mode.value, options.value) && window.confirm(
       '该问题已有研究结果，是否直接查看？\n「确定」= 复用旧结果\n「取消」= 重新研究一遍'
     );
-    const id = reuse ? match.task.id : (await createResearch(q)).task_id;
+    const id = reuse ? match.task.id : (await createResearch(q, mode.value, options.value)).task_id;
     store.refresh();
     if (!disposed) router.push({ name: 'task', params: { id } });
   } catch (e) {
@@ -48,10 +53,15 @@ async function submit() {
       placeholder="输入你的研究问题…（Ctrl+Enter 提交）"
       @keydown.ctrl.enter.prevent="submit"
     ></textarea>
-    <div class="input-actions">
+    <ResearchSettings v-model:mode="mode" v-model:options="options" :disabled="submitting">
       <button class="btn-primary" :disabled="submitting || !question.trim()">
         {{ submitting ? '提交中…' : '开始研究' }}
       </button>
-    </div>
+    </ResearchSettings>
   </form>
 </template>
+
+<style scoped>
+.btn-primary { margin-left: auto; }
+@media(max-width: 520px) { .btn-primary { width: 100%; margin-top: 10px; } }
+</style>

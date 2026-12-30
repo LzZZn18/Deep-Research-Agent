@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import { request } from '../lib/api.js';
 import { taskStatusText } from '../lib/format.js';
 import { agentOption, trendOption, duration, tokens, money, percent } from '../lib/dashboard.js';
+import { labels } from '../lib/strategy.js';
 import AnalysisChart from '../components/AnalysisChart.vue';
 import AnalysisList from '../components/AnalysisList.vue';
 import '../dashboard.css';
@@ -127,6 +128,22 @@ const colors = { done: '#14ae98', failed: '#ed7879', cancelled: '#a5b2ca' };
           <small>状态占比包含取消，成功率仅比较完成与失败。</small>
         </article>
       </div>
+      <article v-if="data.comparison?.length">
+        <header><h2>研究模式对比</h2><small>按实际执行策略归类</small></header>
+        <div class="strategy-scroll">
+          <table>
+            <thead><tr><th>模式</th><th>平均耗时</th><th>平均 Token</th><th>平均费用</th><th>成功率</th></tr></thead>
+            <tbody><tr v-for="row in data.comparison" :key="row.strategy">
+              <th>{{ row.strategy === 'auto' ? '自动（未定）' : labels[row.strategy] }}</th>
+              <td>{{ duration(row.avg_ms) }}</td>
+              <td>{{ row.avg_tokens == null ? '—' : tokens(Math.round(row.avg_tokens)) }}</td>
+              <td>{{ row.avg_cost == null ? '—' : money(row.avg_cost) }}</td>
+              <td>{{ percent(row.success) }}</td>
+            </tr></tbody>
+          </table>
+        </div>
+        <small>平均消耗按所选期间有模型调用的任务计算，耗时仅统计已完成任务。旧记录归入历史模式。</small>
+      </article>
       <AnalysisList :query="query" :status="status" @back="status = ''"/>
       <footer>
         用量按模型调用日期统计，任务按最终结束日期统计。趋势只显示有记录的日期。已删除任务保留统计，隐藏标题与链接。
@@ -136,3 +153,11 @@ const colors = { done: '#14ae98', failed: '#ed7879', cancelled: '#a5b2ca' };
     </template>
   </section>
 </template>
+
+<style scoped>
+.strategy-scroll { overflow-x: auto; margin-bottom: 10px; }
+table { width: 100%; border-collapse: collapse; white-space: nowrap; font-size: 13px; }
+td, th { padding: 12px; text-align: right; border-bottom: 1px solid var(--border); }
+thead { background: var(--bg); color: var(--text-dim); }
+th:first-child { text-align: left; }
+</style>

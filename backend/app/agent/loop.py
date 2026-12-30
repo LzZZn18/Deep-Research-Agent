@@ -24,6 +24,7 @@ async def run_agent(
     system_prompt: str = SYSTEM_PROMPT,
     trace: TraceFn | None = None,
     label: str = "researcher",
+    reserve_summary: bool = False,
 ) -> LLMResponse:
     """手写 tool-calling 循环：
 
@@ -40,8 +41,11 @@ async def run_agent(
         {"role": "user", "content": query},
     ]
 
-    for _ in range(max_steps):
-        response = await provider.chat(messages, tool_schemas)
+    for step in range(max_steps):
+        summarize = reserve_summary and step == max_steps - 1
+        if summarize:
+            messages.append({"role": "user", "content": "请立即根据已有证据撰写发现摘要，保留引用，明确说明信息缺口。"})
+        response = await provider.chat(messages, [] if summarize else tool_schemas)
 
         if trace:
             await trace({

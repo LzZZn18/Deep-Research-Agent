@@ -9,6 +9,7 @@ from fastapi.responses import StreamingResponse
 
 from app.core.config import Settings, get_settings
 from app.core.dependencies import Auth, CurrentUser, get_store
+from app.core.research_strategy import HistoryMode, snapshot
 from app.schemas.research import FavoriteUpdate, ResearchRequest
 
 router = APIRouter()
@@ -49,7 +50,10 @@ async def research(req: ResearchRequest, principal: CurrentUser, settings: Setti
         raise HTTPException(status_code=400, detail="TAVILY_API_KEY 未配置，请在 backend/.env 中填写")
 
     store = await asyncio.to_thread(get_store)
-    task_id = await asyncio.to_thread(store.create_task, req.question, "pending", user_id=principal.id)
+    task_id = await asyncio.to_thread(
+        store.create_task, req.question, "pending", user_id=principal.id,
+        research_mode=req.research_mode, research_config=snapshot(req.research_mode, req.options),
+    )
 
     return await _enqueue(store, settings, task_id, req.question, 0)
 
@@ -150,13 +154,14 @@ async def list_tasks(
     page_size: int | None = Query(None, ge=1, le=100),
     q: str = Query("", max_length=200),
     favorites_only: bool = False,
+    mode: HistoryMode | None = None,
 ):
     store = await asyncio.to_thread(get_store)
     # 无参数调用保留原有的数组格式。
-    if page is None and page_size is None and not q and not favorites_only:
+    if page is None and page_size is None and not q and not favorites_only and not mode:
         return await asyncio.to_thread(store.list_tasks, principal.id)
     return await asyncio.to_thread(
-        store.task_history, principal.id, page or 1, page_size or 10, q.strip(), favorites_only,
+        store.task_history, principal.id, page or 1, page_size or 10, q.strip(), favorites_only, mode,
     )
 
 

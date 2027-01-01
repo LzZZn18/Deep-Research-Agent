@@ -1,10 +1,10 @@
 import { useAuthStore } from '../stores/auth.js';
 import { fetchEventSource } from '@microsoft/fetch-event-source';
 
-export function subscribeEvents(taskId, onEvent, onDisconnect) {
+export function subscribeEvents(taskId, onEvent, onDisconnect, path = '/tasks/' + taskId + '/events') {
   const controller = new AbortController();
   const { signal } = controller;
-  fetchEventSource('/api/tasks/' + taskId + '/events', {
+  fetchEventSource('/api' + path, {
     signal,
     fetch: useAuthStore().authorizedFetch,
     openWhenHidden: true,

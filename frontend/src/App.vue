@@ -27,7 +27,7 @@ watch(() => auth.user?.id, (id, previous, cleanup) => {
   <div v-else-if="auth.user" :key="auth.user.id" class="app">
     <TaskSidebar />
     <main class="main">
-      <div class="page" :class="{ 'dashboard-page': route.path === '/dashboard' }">
+      <div class="page" :class="{ 'dashboard-page': ['/dashboard','/evaluations'].includes(route.path) }">
         <RouterView :key="route.path" />
       </div>
     </main>

@@ -10,7 +10,8 @@ import threading
 
 import redis.asyncio as aioredis
 from arq.connections import RedisSettings
-from arq.worker import Worker
+from arq.worker import Worker, func
+from app.evaluation.runner import run_evaluation
 
 from app.agent.orchestrator import run_deep_research
 from app.core.config import get_settings
@@ -135,6 +136,7 @@ async def run_research_task(ctx, task_id: int, question: str, run_id: int = 0) -
 
 async def on_startup(_ctx) -> None:
     """worker 启动时清理卡在 running 的僵尸任务（上次硬停遗留）。"""
+    _ctx["load_models"] = _load_models
     store = VectorStore(_settings.db_url, _settings.embedding_dim)
     await asyncio.to_thread(store.init_schema)
     n = await asyncio.to_thread(store.fail_stale_running)
@@ -144,7 +146,7 @@ async def on_startup(_ctx) -> None:
 
 if __name__ == "__main__":
     Worker(
-        functions=[run_research_task],
+        functions=[run_research_task, func(run_evaluation, timeout=604800)],
         redis_settings=RedisSettings.from_dsn(_settings.redis_url),
         max_jobs=_settings.worker_concurrency,
         job_timeout=int(_settings.task_timeout) + 60,

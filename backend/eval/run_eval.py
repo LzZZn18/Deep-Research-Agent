@@ -14,14 +14,10 @@
 import argparse
 import asyncio
 import json
-import re
 import sys
-import time
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlparse, urlunparse
 
-import psycopg
 
 # Windows 下 stdout/stderr 默认可能是 GBK，强制 UTF-8 避免中文日志乱码
 # （stderr 也要改：retry 里的 logger.warning 走 stderr）
@@ -33,191 +29,47 @@ if hasattr(sys.stderr, "reconfigure"):
 ROOT = Path(__file__).resolve().parents[1]  # backend/
 sys.path.insert(0, str(ROOT))
 
-from app.agent.orchestrator import run_deep_research
 from app.core.config import get_settings
 from app.core.llm.deepseek import DeepSeekProvider
+from app.core.research_strategy import Options, snapshot
+from app.evaluation.database import ensure_eval_db
+from app.evaluation.runner import execute
 from app.rag.embedding import FastEmbedEmbedder
 from app.rag.store import VectorStore
-from app.tools.fetch import FetchTool
-from app.tools.search import SearchTool
-from app.tools.vector_search import VectorSearchTool
 
-EVAL_DB = "deepsearch_eval"
 QUESTIONS_FILE = Path(__file__).parent / "questions.json"
 RESULTS_DIR = Path(__file__).parent / "results"
 
-JUDGE_SYSTEM = """你是一名严谨的研究报告评审专家。请根据原始问题、期望关键点和引用表，对一份研究报告打分。
 
-评分维度（每项 1~5 分，整数）：
-- relevance 相关性：报告是否紧扣原问题，没有跑题或答非所问。
-- accuracy 准确性：事实陈述是否准确，是否覆盖期望关键点（key_points 若提供）。
-- citation 引用正确性：报告中的 [n] 引用是否真实存在且支撑论断；若报告本身不含任何引用（例如简单直答），本项填 null。
-- completeness 完整性：是否覆盖问题的主要方面，没有重大遗漏。
-- structure 结构：组织是否清晰、有层次、便于阅读。
+async def run_one(store, config, dependencies, q):
+    print(f"[eval] 开始：{q['question']}", flush=True)
+    result = dict(id=q["id"], question=q["question"], type=q["type"], requested_mode=config["mode"])
 
-只输出一个 JSON 对象，不要输出其他任何文字，格式：
-{"relevance": 5, "accuracy": 4, "citation": 4, "completeness": 4, "structure": 4, "summary": "一句话中文总评"}"""
+    async def save(status, data, score=None):
+        result.update(data, status=status)
+        if score:
+            result["judge"] = score
+        return True
 
-
-def _extract_json(text: str) -> dict:
-    if not text:
-        return {}
-    cleaned = re.sub(r"```[a-zA-Z]*", "", text)
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start == -1 or end == -1 or end < start:
-        return {}
-    try:
-        return json.loads(cleaned[start : end + 1])
-    except json.JSONDecodeError:
-        return {}
-
-
-def _swap_db(dsn: str, dbname: str) -> str:
-    p = urlparse(dsn)
-    return urlunparse(p._replace(path=f"/{dbname}"))
-
-
-def ensure_eval_db(settings) -> str:
-    """创建独立的 deepsearch_eval 库（避免污染 dev 数据），返回 eval DSN。"""
-    admin = _swap_db(settings.db_url, "postgres")
-    eval_dsn = _swap_db(settings.db_url, EVAL_DB)
-    last_err = None
-    for attempt in range(30):
-        try:
-            with psycopg.connect(admin, autocommit=True) as conn:
-                exists = conn.execute(
-                    "SELECT 1 FROM pg_database WHERE datname = %s", (EVAL_DB,)
-                ).fetchone()
-                if not exists:
-                    conn.execute(f'CREATE DATABASE "{EVAL_DB}"')
-            return eval_dsn
-        except psycopg.OperationalError as e:
-            last_err = e
-            time.sleep(2)
-    raise RuntimeError(f"无法连接 PostgreSQL（{admin}）：{last_err}")
-
-
-def check_citations(report: str, citations: list[dict]) -> dict:
-    """程序化校验引用完整性：报告里的 [n] 是否都对应真实来源。"""
-    valid = {c["citation_id"] for c in citations}
-    refs = [int(m) for m in re.findall(r"\[(\d+)\]", report)]
-    unique = set(refs)
-    fabricated = sorted({n for n in unique if n not in valid})
-    return {
-        "total_refs": len(refs),
-        "unique_refs": len(unique),
-        "available_sources": len(valid),
-        "fabricated": fabricated,
-        "fabricated_rate": round(len(fabricated) / len(unique), 4) if unique else 0.0,
-    }
-
-
-async def judge(
-    provider,
-    question: str,
-    key_points: list[str],
-    citations: list[dict],
-    report: str,
-) -> dict:
-    citations_text = "\n".join(
-        f"[{c['citation_id']}] {c['title'] or c['url']} — {c['url']}" for c in citations
-    )
-    kp = "、".join(key_points) if key_points else "（无）"
-    user = (
-        f"原问题：{question}\n"
-        f"期望关键点：{kp}\n"
-        f"引用表（[n] → 标题/链接）：\n{citations_text or '(无)'}\n\n"
-        f"报告：\n{report}"
-    )
-    resp = await provider.chat(
-        [{"role": "system", "content": JUDGE_SYSTEM}, {"role": "user", "content": user}],
-        [],
-    )
-    return _extract_json(resp.content or "")
-
-
-async def run_one(settings, provider, store, embedder, q: dict, skip_judge: bool) -> dict:
-    question = q["question"]
-    qtype = q.get("type", "research")
-    key_points = q.get("key_points", [])
-    print(f"[eval] 开始：{question}", flush=True)
-    task_id = await asyncio.to_thread(store.create_task, question, "running")
-    tools = [
-        SearchTool(api_key=settings.tavily_api_key),
-        FetchTool(store=store, embedder=embedder, task_id=task_id),
-        VectorSearchTool(store=store, embedder=embedder, task_id=task_id),
-    ]
-    t0 = time.perf_counter()
-    try:
-        report = await asyncio.wait_for(
-            run_deep_research(
-                provider=provider,
-                store=store,
-                tools=tools,
-                question=question,
-                task_id=task_id,
-                max_sub_questions=settings.max_sub_questions,
-                max_critic_rounds=settings.max_critic_rounds,
-                researcher_steps=settings.researcher_steps,
-                emit=None,
-            ),
-            timeout=settings.task_timeout,
-        )
-        await asyncio.to_thread(store.save_report, task_id, report)
-        await asyncio.to_thread(store.finish_if_running, task_id, "done")
-        sources = await asyncio.to_thread(store.list_task_sources, task_id)
-        stats = await asyncio.to_thread(store.task_stats, task_id)
-        result = {
-            "id": q["id"],
-            "question": question,
-            "type": qtype,
-            "status": "done",
-            "report": report,
-            "elapsed_s": round(time.perf_counter() - t0, 1),
-            "sources": sources,
-            "citations": check_citations(report, sources),
-            "stats": stats,
-        }
-    except asyncio.TimeoutError:
-        result = {
-            "id": q["id"], "question": question, "type": qtype, "status": "timeout",
-            "elapsed_s": round(time.perf_counter() - t0, 1),
-            "error": f"超时（>{settings.task_timeout:g}s）",
-        }
-    except Exception as e:
-        result = {
-            "id": q["id"], "question": question, "type": qtype, "status": "failed",
-            "elapsed_s": round(time.perf_counter() - t0, 1), "error": str(e),
-        }
-
-    if result.get("report") and not skip_judge:
-        print(f"[eval] 打分：{question}", flush=True)
-        try:
-            result["judge"] = await judge(
-                provider, question, key_points, result.get("sources", []), result["report"]
-            )
-        except Exception as e:
-            result["judge_error"] = str(e)
-    print(f"[eval] 结束：{question} -> {result['status']}", flush=True)
+    research = q["type"] != "simple"
+    question = dict(q, expected="research" if research else "simple", citation=research, web=research)
+    await execute(store, config, dict(question=question, data={}), save, *dependencies)
+    print(f"[eval] 结束：{q['question']} -> {result['status']}", flush=True)
     return result
 
 
-async def main(skip_judge: bool, limit: int) -> None:
+async def main(skip_judge: bool, limit: int, mode: str) -> None:
     settings = get_settings()
-    print("[eval] 连接/创建 eval 库…", flush=True)
-    eval_dsn = ensure_eval_db(settings)
-    store = VectorStore(eval_dsn, settings.embedding_dim)
+    store = VectorStore(ensure_eval_db(settings), settings.embedding_dim)
     store.init_schema()
-    print("[eval] 加载 embedding 模型…", flush=True)
-    embedder = FastEmbedEmbedder(settings.embedding_model, settings.embedding_dim)
-    provider = DeepSeekProvider(
-        api_key=settings.deepseek_api_key,
-        base_url=settings.deepseek_base_url,
-        model=settings.deepseek_model,
-        timeout=settings.llm_timeout,
-        retries=settings.llm_retries,
-    )
+
+    def provider(name):
+        return DeepSeekProvider(settings.deepseek_api_key, settings.deepseek_base_url, name,
+                                settings.llm_timeout, settings.llm_retries)
+
+    dependencies = (FastEmbedEmbedder(settings.embedding_model, settings.embedding_dim),
+                    provider(settings.deepseek_model), provider(settings.eval_judge_model or settings.deepseek_model))
+    config = dict(mode=mode, strategy=snapshot(mode, Options()), timeout=settings.task_timeout, judge=not skip_judge)
     questions = json.loads(QUESTIONS_FILE.read_text(encoding="utf-8"))
     if limit:
         questions = questions[:limit]
@@ -225,7 +77,7 @@ async def main(skip_judge: bool, limit: int) -> None:
 
     results = []
     for q in questions:
-        results.append(await run_one(settings, provider, store, embedder, q, skip_judge))
+        results.append(await run_one(store, config, dependencies, q))
 
     print("\n" + "=" * 70)
     print("评测汇总")
@@ -276,5 +128,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="DeepResearch 输出质量评测")
     parser.add_argument("--skip-judge", action="store_true", help="只跑流水线 + 引用校验，不做 LLM 打分")
     parser.add_argument("--limit", type=int, default=0, help="只跑前 N 个问题（0 = 全部）")
+    parser.add_argument("--mode", choices=["auto", "quick", "standard", "deep"], default="auto")
     args = parser.parse_args()
-    asyncio.run(main(args.skip_judge, args.limit))
+    asyncio.run(main(args.skip_judge, args.limit, args.mode))

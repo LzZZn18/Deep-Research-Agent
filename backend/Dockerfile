@@ -11,6 +11,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
+COPY eval/questions.json ./eval/questions.json
 
 EXPOSE 8000
 

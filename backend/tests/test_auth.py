@@ -362,3 +362,86 @@ async def test_research_options_history_and_comparison(client, store):
     rows = (await client.get("/api/dashboard/overview")).json()["comparison"]
     deep = next(r for r in rows if r["strategy"] == "deep")
     assert deep["success"] == 1 and deep["avg_tokens"] == 15 and float(deep["avg_cost"]) == 0.02
+
+
+async def test_evaluation_flow(client, store, monkeypatch):
+    from app.evaluation import runner
+    from app.evaluation.database import initialize, database, connect
+    from app.api import evaluations
+    from app.core.llm.base import LLMResponse
+    from app.evaluation.metrics import grade
+
+    dsn = initialize(store.dsn, store.dim)
+    app.dependency_overrides[database] = lambda: dsn
+    monkeypatch.setattr(runner, "database", lambda: dsn)
+    monkeypatch.setattr(evaluations, "get_settings", app.dependency_overrides[get_settings])
+    with connect(dsn) as c:
+        assert c.info.dbname == "deepsearch_test"
+        c.execute("TRUNCATE eval_run,eval_dataset CASCADE")
+    class Model:
+        model = "deepseek-chat"
+        calls = 0
+        valid = False
+
+        async def chat(self, messages, tools):
+            if "评审专家" in messages[0]["content"]:
+                text = '{"relevance":5,"accuracy":4,"completeness":5,"structure":5,"summary":"ok"}' if self.valid else '{}'
+            else:
+                self.calls += 1
+                text = '{"complexity":"simple","direct_answer":"yes"}'
+            return LLMResponse(content=text, prompt_tokens=12, completion_tokens=3, total_tokens=15)
+    model = Model()
+    monkeypatch.setattr(runner, "models", lambda config, loader: (None, model, model))
+    url = "/api/evaluations"
+    assert (await client.get(url)).status_code == 401
+    await register(client)
+    assert len((await client.get(url)).json()["datasets"][0]["questions"]) == 10
+    body = dict(name="demo", questions=[dict(question="Q?", expected="simple")])
+    did = (await client.post(url + "/datasets", json=body)).json()["id"]
+    path = url + "/datasets/" + str(did)
+    assert (await client.put(path, json=body)).status_code == 409
+    assert (await client.put(path, json=dict(body, version=1))).json()["version"] == 2
+    payload = dict(dataset_id=did, version=2, name="trial", repeats=2, concurrency=2)
+    rid = (await client.post(url + "/runs", json=payload)).json()["id"]
+    run = url + "/runs/" + str(rid)
+    assert (await client.post(run + "/cancel")).status_code == 200
+    await runner.run_evaluation({}, rid, 0)
+    assert model.calls == 0
+    assert (await client.post(run + "/resume")).status_code == 200
+    await runner.run_evaluation({}, rid, 2)
+    failed = (await client.get(run)).json()
+    assert failed["status"] == "partial", failed
+    assert model.calls == 2
+    model.valid = True
+    assert (await client.post(run + "/retry")).status_code == 200
+    await runner.run_evaluation({}, rid, 3)
+    data = (await client.get(run)).json()
+    assert data["status"] == "done", data
+    assert len(data["items"]) == 2 and model.calls == 2
+    item = data["items"][0]
+    assert item["score"]["total"] == 93.75 and item["data"]["checks"]["matched"]
+    assert item["data"]["judge_usage"]["tokens"] == 15
+    assert "event: progress" in (await client.get(run + "/events")).text
+    # 运行中取消后，原代次迟到的结果不能覆盖新一轮。
+    another = (await client.post(url + "/runs", json=dict(payload, judge=False, repeats=1))).json()["id"]
+    other_path = url + "/runs/" + str(another)
+    config, rows = runner.claim(dsn, another, 0)
+    task_id = runner.start_task(dsn, config, "Q?")
+    store.add_trace(task_id, "planner", "llm", "", "", "", 2, 4, 6, 0.002, 1)
+    assert runner.update(dsn, another, 0, rows[0]["id"], "running", {"task_id": task_id})
+    assert (await client.post(other_path + "/cancel")).status_code == 200
+    assert store.run_status(task_id, 0) == "cancelled"
+    assert (await client.post(other_path + "/resume")).status_code == 200
+    assert not runner.update(dsn, another, 0, rows[0]["id"], "done", {})
+    await runner.run_evaluation({}, another, 2)
+    result = (await client.get(other_path)).json()["items"][0]
+    assert result["previous"][0]["data"]["stats"]["total_tokens"] == 6
+    assert result["status"] == "done" and result["score"] is None
+    assert (await client.delete(path)).status_code == 200
+    assert (await client.get(run)).json()["config"]["dataset"] == "demo"
+    with pytest.raises(ValueError):
+        grade('{"summary":"ok","accuracy":99}', False, False)
+    await register(client, "Bob")
+    assert (await client.get(run)).status_code == 404
+    assert (await client.post(run + "/retry")).status_code == 404
+    assert (await client.get(url)).json()["runs"] == []
